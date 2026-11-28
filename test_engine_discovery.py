@@ -5,6 +5,7 @@ only .env API keys: subscriptions live in auth.json. OMP's model_cache table
 also changed columns, and OpenCode/Pi were not listed as engines at all.
 """
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -138,6 +139,47 @@ class TestOtherEngineCaches(unittest.TestCase):
                         result = botty_backend.get_dynamic_engine_models("pi")
         self.assertEqual(result["providers"][0]["models"][0]["id"],
                          "opencode-go/deepseek-v4.1-flash")
+
+
+class TestOmpCustomProviderCredentials(unittest.TestCase):
+    """A models.yml `apiKey` names an environment variable; a literal key is not read.
+
+    The braced form used to be sliced one character short: `key[4:-1]` on
+    `{env:MY_KEY}` produced `:MY_KEY`, so a provider configured exactly as
+    documented was looked up under a name nobody sets and silently vanished from
+    the catalog.
+    """
+
+    def _discovered(self, api_key, env):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "models.yml").write_text(
+                "providers:\n  custom-one:\n    apiKey: " + json.dumps(api_key) + "\n",
+                encoding="utf-8")
+            with mock.patch.object(botty_backend, "OMP_DIR", root):
+                with mock.patch.object(botty_backend, "OMP_AGENT_DIR", root / "agent"):
+                    with mock.patch.dict(os.environ, env, clear=False):
+                        return botty_backend._omp_active_provider_ids()
+
+    def test_braced_env_form_is_discovered(self):
+        self.assertEqual(self._discovered("{env:MY_KEY}", {"MY_KEY": "value"}), {"custom-one"})
+
+    def test_bare_env_name_form_is_discovered(self):
+        self.assertEqual(self._discovered("MY_KEY", {"MY_KEY": "value"}), {"custom-one"})
+
+    def test_unset_or_empty_variable_drops_the_provider(self):
+        self.assertEqual(self._discovered("{env:BOTTY_TEST_UNSET_KEY}", {}), set())
+        self.assertEqual(self._discovered("{env:BOTTY_TEST_EMPTY_KEY}",
+                                          {"BOTTY_TEST_EMPTY_KEY": ""}), set())
+
+    def test_literal_key_is_not_read_as_a_name(self):
+        self.assertEqual(self._discovered("***", {"***": "value"}), set())
+
+    def test_malformed_tokens_are_rejected(self):
+        for token in ("{env:}", "{env:   }", "{env:MY-KEY}", "{env}", "{MY_KEY}",
+                      "{env:MY_KEY", ""):
+            with self.subTest(token=token):
+                self.assertEqual(self._discovered(token, {"MY-KEY": "v", "MY_KEY": "v"}), set())
 
 
 if __name__ == "__main__":

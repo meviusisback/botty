@@ -4799,12 +4799,41 @@ def ask(query: str, image_path: Optional[str] = None, file_path: Optional[str] =
         return {"ok": False, "error": f"internal error: {detail}"}
 
 
+_OMP_ENV_TOKEN_RE = re.compile(r"^\{env:(.*)\}$")
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _omp_api_key_env_name(raw: object) -> Optional[str]:
+    """Environment variable named by a models.yml `apiKey` value, or None.
+
+    OMP writes a custom provider's credential as either `{env:MY_KEY}` or a bare
+    `MY_KEY`; both name a variable whose presence decides whether the provider
+    counts. A literal key is never read here, so it resolves to None and the
+    provider stays out of the catalog, and a malformed or empty token is rejected
+    instead of being looked up under a nonsense name. The braced form used to be
+    sliced one character short, which turned `{env:MY_KEY}` into `:MY_KEY` and
+    dropped every provider configured exactly as documented.
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    token = _OMP_ENV_TOKEN_RE.match(text)
+    if token:
+        text = token.group(1).strip()
+    elif "{" in text or "}" in text:
+        return None
+    return text if _ENV_VAR_NAME_RE.match(text) else None
+
+
 def _omp_active_provider_ids() -> set:
     """Providers OMP has a live credential or a configured API key for.
 
     OMP's model_cache lists every provider it knows about (40 on this host);
-    auth_credentials in agent.db and models.yml with a set API key are what the
-    user actually subscribed to. Only provider names are returned.
+    auth_credentials in agent.db and models.yml entries whose `apiKey` names a set
+    environment variable are what the user actually subscribed to. Only provider
+    names are returned.
     """
     ids = set()
     try:
@@ -4829,12 +4858,16 @@ def _omp_active_provider_ids() -> set:
                     cfg = yaml.safe_load(f) or {}
                 break
         if isinstance(cfg, dict):
-            for provider_id in (cfg.get("providers") or {}):
+            providers = cfg.get("providers")
+            if not isinstance(providers, dict):
+                providers = {}
+            for provider_id, entry in providers.items():
                 if not isinstance(provider_id, str) or not _valid_engine_id(provider_id):
                     continue
-                key = str(cfg["providers"][provider_id].get("apiKey", ""))
-                env_name = key[4:-1] if key.startswith("{env:") and key.endswith("}") else key
-                if os.environ.get(env_name):
+                if not isinstance(entry, dict):
+                    continue
+                env_name = _omp_api_key_env_name(entry.get("apiKey"))
+                if env_name and os.environ.get(env_name):
                     ids.add(provider_id)
     except Exception:
         pass

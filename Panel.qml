@@ -5,6 +5,7 @@ import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -18,12 +19,12 @@ Panel {
   implicitWidth: root.barShowsText ? Math.max(dataButton.implicitWidth, Style.space(120)) : button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.6)
   readonly property color muted: alpha(foreground, 0.45)
-  readonly property color accent: Color.accent
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
-  readonly property color track: Style.selectedFillFor(foreground, Color.accent)
+  readonly property color accent: Commons.Color.accent
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property color track: Style.selectedFillFor(foreground, Commons.Color.accent)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   // Plugin settings
@@ -2110,7 +2111,7 @@ Panel {
                           text: "+ Show 20 more"
                           font.family: root.fontFamily
                           font.pixelSize: Style.space(10)
-                          color: pillMoreMouse.containsMouse ? Color.background : root.foreground
+                          color: pillMoreMouse.containsMouse ? Commons.Color.background : root.foreground
                         }
                         MouseArea {
                           id: pillMoreMouse
@@ -2135,7 +2136,7 @@ Panel {
                           text: "Show all"
                           font.family: root.fontFamily
                           font.pixelSize: Style.space(10)
-                          color: pillAllMouse.containsMouse ? Color.background : root.foreground
+                          color: pillAllMouse.containsMouse ? Commons.Color.background : root.foreground
                         }
                         MouseArea {
                           id: pillAllMouse
@@ -2160,7 +2161,7 @@ Panel {
                           text: "Collapse to recent"
                           font.family: root.fontFamily
                           font.pixelSize: Style.space(10)
-                          color: pillCollapseMouse.containsMouse ? Color.background : root.foreground
+                          color: pillCollapseMouse.containsMouse ? Commons.Color.background : root.foreground
                         }
                         MouseArea {
                           id: pillCollapseMouse
@@ -2968,7 +2969,7 @@ Panel {
                 font.family: root.fontFamily
                 font.pixelSize: Style.space(14)
                 font.bold: true
-                color: scrollBottomMouse.containsMouse ? Color.background : root.foreground
+                color: scrollBottomMouse.containsMouse ? Commons.Color.background : root.foreground
               }
 
               MouseArea {

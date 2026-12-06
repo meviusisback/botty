@@ -472,6 +472,33 @@ Panel {
     root.selectionCapture = null
   }
 
+  function endCaptureConsent() {
+    // Closing or dismissing the panel ends the consent the Include granted.
+    // The pending request id is cleared here too, so a reply that arrives after
+    // the close no longer matches anything and is discarded by
+    // captureReplyMatches even if the panel is reopened before it lands. The
+    // staged capture, the Include chip and the chip's payload are cleared with
+    // it: nothing is left for a Send, and a reopened panel needs a fresh
+    // Include before it can send Desktop Context (HANCORE round 3, class 1).
+    var rid = String(root.pendingCaptureRequestId || root.stagedCaptureRequestId
+                     || root.pendingIpcRequestId || "")
+    // Stop an include still running: its file must not be minted after the
+    // discard below. Any file it already wrote is revoked and removed.
+    if (situationProc.running) situationProc.running = false
+    root.cancelPendingCaptureRequest()
+    root.situationContextEnabled = false
+    root.situationData = null
+    if (rid.length > 0) {
+      // The request identity is invalidated on the backend too: the stored
+      // capture for this include is revoked and deleted, so the file is gone
+      // or unusable even if the reply lands after this close.
+      discardCaptureProc.command = ["python3", root.scriptPath(), "discard-capture",
+                                    "--request-id", rid]
+      discardCaptureProc.running = false
+      discardCaptureProc.running = true
+    }
+  }
+
   function fetchSituationContext(isIpc) {
     // Every include is a NEW request: whatever an earlier action staged is no
     // longer sendable. Until THIS reply arrives there is no capture for Send.
@@ -876,6 +903,10 @@ Panel {
       focusTimer.start()
       Qt.callLater(function() { root.focusPrompt() })
     } else {
+      // Dismissal and close are both this transition. The user closed the
+      // panel, so the include consent ends here: its pending request, staged
+      // capture and chip are dropped, and a late reply can never reach Send.
+      root.endCaptureConsent()
       root.releasePromptFocus()
     }
   }
@@ -1221,6 +1252,19 @@ Panel {
           root.pendingIpcRequestId = ""
         }
       }
+    }
+  }
+
+  Process {
+    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
+    id: discardCaptureProc
+    command: ["python3", root.scriptPath(), "discard-capture"]
+    stdout: StdioCollector {
+      waitForEnd: false
+      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(discardCaptureProc) }
+      // The answer is only a count; the durable effect is the file removal and
+      // the revocation marker on the backend. Nothing to mirror into the UI.
+      onStreamFinished: {}
     }
   }
 

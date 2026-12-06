@@ -23,6 +23,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 BACKEND = "botty_backend.py"
+PANEL = "Panel.qml"
+CAPTURE_CLOSE_HARNESS = "test_panel_capture_close.js"
 TESTS = "test_selection_capture.py"
 DICTATION_TESTS = "test_dictation_recording.py"
 DICTATION_GUARD_TEST_NAMES = {
@@ -122,11 +124,12 @@ GUARDS = [
      "test_expired_capture_is_pruned_and_refused"),
 
     ("store-failure stderr note (failed store silently reports a capture)",
-     '''        if not _check_capture_dir(root):
-            print(f"botty: could not persist the selection capture: ledger dir "''',
-     '''        if not _check_capture_dir(root):
-            pass  # GUARD-DELETED (note removed)
-            print(f"botty: never-reached: ledger dir "''',
+     '''        if path.parent.is_file():
+            print(f"botty: could not persist the selection capture: ledger "
+                  f"location {path.parent} is a file, not a directory",
+                  file=sys.stderr)''',
+     '''        if path.parent.is_file():
+            pass  # GUARD-DELETED (note removed)''',
      "test_failed_capture_store_reports_on_stderr"),
 
     ("live-capture cap (stuck widget can fill the ledger dir)",
@@ -180,7 +183,93 @@ GUARDS = [
     except Exception as e:
         return {"ok": False, "error": f"Cannot start recording: {e}"}''',
      '''    wav = Path(_voice_wav_file()).absolute()  # GUARD-DELETED''',
-     "test_start_refuses_when_no_private_capture_path_resolves"),]
+     "test_start_refuses_when_no_private_capture_path_resolves"),
+
+    # --- round-three guards (closing the panel invalidates the request) ------
+    ("close revokes the request before deleting its capture",
+     '''    _revoke_selection_request(key)
+    removed = 0''',
+     '''    removed = 0  # GUARD-DELETED (no revocation marker)''',
+     "test_revoked_request_makes_a_late_written_capture_unusable"),
+
+    ("close deletes the stored capture for the request",
+     '''                if isinstance(data, dict) and _clean_request_id(data.get("request_id")) == key:
+                    path.unlink(missing_ok=True)
+                    removed += 1''',
+     '''                if isinstance(data, dict) and _clean_request_id(data.get("request_id")) == key:
+                    pass  # GUARD-DELETED (file kept)''',
+     "test_discard_capture_removes_the_stored_file_for_its_request"),
+
+    ("revoked request refuses a late store",
+     '''    if request_key and _is_selection_request_revoked(request_key):
+        return False''',
+     '''    if False:  # GUARD-DELETED (late store allowed)
+        return False''',
+     "test_revoked_request_cannot_store_a_late_capture"),
+
+    ("revoked request makes a late-written capture unusable",
+     '''    if _is_selection_request_revoked(cap.get("request_id")):
+        return None''',
+     '''    if False:  # GUARD-DELETED (late file consumed)
+        return None''',
+     "test_revoked_request_makes_a_late_written_capture_unusable"),
+
+    ("include stores the request id with its capture",
+     '''            _store_selection_capture(cid, selection, request_id=request_id)''',
+     '''            _store_selection_capture(cid, selection)  # GUARD-DELETED''',
+     "test_include_time_capture_records_the_request_id_for_close"),]
+
+# QML guard name -> (old snippet, replacement, test that MUST fail). The widget
+# guard is executable too: test_panel_capture_close.js lifts the real functions
+# and signal handlers out of Panel.qml and drives the close/late-reply/reopen
+# cycle, so deleting the close hook lets the late reply be adopted and the test
+# fails. The scratch copy therefore needs Panel.qml and the harness as well.
+QML_GUARDS = [
+    ("qml close ends capture consent (close leaves the pending include alive)",
+     '''      root.endCaptureConsent()
+      root.releasePromptFocus()''',
+     '''      root.releasePromptFocus()  // GUARD-DELETED''',
+     "test_close_with_a_capture_in_flight_discards_the_late_reply"),
+
+    ("qml close turns the Include chip off (stale chip survives the close)",
+     '''    root.cancelPendingCaptureRequest()
+    root.situationContextEnabled = false
+    root.situationData = null''',
+     '''    root.cancelPendingCaptureRequest()  // GUARD-DELETED (chip kept)''',
+     "test_close_with_a_capture_in_flight_discards_the_late_reply"),
+
+    ("qml close drops a staged capture (pre-close capture survives)",
+     '''    root.stagedCaptureRequestId = ""
+    root.selectionCapture = null
+  }
+
+  function endCaptureConsent()''',
+     '''    root.selectionCapture = null  // GUARD-DELETED (staged id kept)
+  }
+
+  function endCaptureConsent()''',
+     "test_close_with_a_capture_in_flight_discards_the_late_reply"),
+]
+
+
+def _qualified_name(workdir: Path, test_file: str, test_name: str) -> str:
+    """Resolve a bare test method to its class for `unittest module.Class.test`.
+
+    `python -m unittest module.test_name` only sees module attributes, so a
+    method on a TestCase class loaded that way is an AttributeError — which the
+    sweep used to count as "failed", i.e. a pass for every guard. Scan the test
+    file for the class that owns the method instead.
+    """
+    if "." in test_name:
+        return test_name
+    cls = None
+    for line in (workdir / test_file).read_text(encoding="utf-8").splitlines():
+        m = re.match(r"class\s+(\w+)", line)
+        if m:
+            cls = m.group(1)
+        if cls and re.match(r"\s+def\s+" + re.escape(test_name) + r"\b", line):
+            return f"{cls}.{test_name}"
+    return test_name
 
 
 def run_test(workdir: Path, test_name: str, test_file: str = TESTS) -> tuple[bool, str, int, int]:
@@ -189,8 +278,9 @@ def run_test(workdir: Path, test_name: str, test_file: str = TESTS) -> tuple[boo
     env.update({k: v for k, v in __import__("os").environ.items()
                 if k in ("HOME", "LANG", "LC_ALL")})
     module = Path(test_file).stem
+    qualified = _qualified_name(workdir, test_file, test_name)
     r = subprocess.run(
-        [sys.executable, "-m", "unittest", f"{module}.{test_name}"],
+        [sys.executable, "-m", "unittest", f"{module}.{qualified}"],
         capture_output=True, text=True, timeout=300, cwd=workdir, env=env)
     out = r.stdout + r.stderr
     ran = collected = 0
@@ -199,38 +289,46 @@ def run_test(workdir: Path, test_name: str, test_file: str = TESTS) -> tuple[boo
         ran = collected = int(m.group(1))
     failed = ("FAILED" in out) or ("ERROR" in out)
     skipped = "skipped" in out
-    return (failed and not skipped), out, ran, collected
+    # A loader failure is not the named test failing: it means the name did not
+    # resolve, and counting it would make every guard look caught.
+    load_error = "_FailedTest" in out
+    return (failed and not skipped and not load_error), out, ran, collected
 
 
 def main() -> int:
     results = []
     all_ok = True
-    for name, old, new, test_name in GUARDS:
-        tmp = Path(tempfile.mkdtemp(prefix="guard-sweep-"))
-        test_file = DICTATION_TESTS if test_name in DICTATION_GUARD_TEST_NAMES else TESTS
-        try:
-            shutil.copy(REPO / BACKEND, tmp / BACKEND)
-            shutil.copy(REPO / test_file, tmp / test_file)
-            src = (tmp / BACKEND).read_text(encoding="utf-8")
-            if old not in src:
-                results.append((name, test_name, False, "GUARD SNIPPET NOT FOUND (drift)", 0, 0))
+    for target, guards in ((BACKEND, GUARDS), (PANEL, QML_GUARDS)):
+        for name, old, new, test_name in guards:
+            tmp = Path(tempfile.mkdtemp(prefix="guard-sweep-"))
+            test_file = DICTATION_TESTS if test_name in DICTATION_GUARD_TEST_NAMES else TESTS
+            try:
+                files = [BACKEND, test_file]
+                if target == PANEL:
+                    files += [PANEL, CAPTURE_CLOSE_HARNESS]
+                for filename in files:
+                    shutil.copy(REPO / filename, tmp / filename)
+                src = (tmp / target).read_text(encoding="utf-8")
+                if old not in src:
+                    results.append((name, test_name, False,
+                                    "GUARD SNIPPET NOT FOUND (drift)", 0, 0))
+                    all_ok = False
+                    continue
+                (tmp / target).write_text(src.replace(old, new), encoding="utf-8")
+                failed, out, ran, collected = run_test(tmp, test_name, test_file)
+                ok = failed
+                all_ok = all_ok and ok
+                # The named test must be the one that ran (not skipped, not zero).
+                if ran != collected or ran == 0:
+                    ok = False
+                    all_ok = False
+                tail = [l for l in out.splitlines() if l.strip()][-1:] or [""]
+                results.append((name, test_name, ok, tail[0][:80], ran, collected))
+            except subprocess.TimeoutExpired:
+                results.append((name, test_name, False, "TIMEOUT", 0, 0))
                 all_ok = False
-                continue
-            (tmp / BACKEND).write_text(src.replace(old, new), encoding="utf-8")
-            failed, out, ran, collected = run_test(tmp, test_name, test_file)
-            ok = failed
-            all_ok = all_ok and ok
-            # The named test must be the one that ran (not skipped, not zero).
-            if ran != collected or ran == 0:
-                ok = False
-                all_ok = False
-            tail = [l for l in out.splitlines() if l.strip()][-1:] or [""]
-            results.append((name, test_name, ok, tail[0][:80], ran, collected))
-        except subprocess.TimeoutExpired:
-            results.append((name, test_name, False, "TIMEOUT", 0, 0))
-            all_ok = False
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
 
     print(f"{'guard':<70} {'test':<62} {'ok':<5} ran/collected  last line")
     for name, test_name, ok, tail, ran, collected in results:

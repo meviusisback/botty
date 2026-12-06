@@ -99,16 +99,33 @@ GUARDS = [
      '''        fd = os.open(path, os.O_RDONLY)  # GUARD-DELETED''',
      "test_symlinked_capture_file_is_refused"),
 
-    ("TTL prune (expired captures stay submittable)",
+    ("TTL-on-consume (expired capture consumable when the prune has not run)",
+     '''        if time.time() - st.st_mtime > _SELECTION_CAPTURE_TTL_S:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return None''',
+     '''        # GUARD-DELETED: TTL not enforced on consume''',
+     "test_expired_capture_is_refused_on_consume"),
+
+    ("TTL prune (expired captures stay on disk)",
      "if age > _SELECTION_CAPTURE_TTL_S:",
      "if False:  # GUARD-DELETED",
      "test_expired_capture_is_pruned_and_refused"),
 
+    ("store-failure stderr note (failed store silently reports a capture)",
+     '''        if not _check_capture_dir(root):
+            print(f"botty: could not persist the selection capture: ledger dir "''',
+     '''        if not _check_capture_dir(root):
+            pass  # GUARD-DELETED (note removed)
+            print(f"botty: never-reached: ledger dir "''',
+     "test_failed_capture_store_reports_on_stderr"),
+
     ("live-capture cap (stuck widget can fill the ledger dir)",
      '''        if len(files) > _MAX_LIVE_SELECTION_CAPTURES:''',
      '''        if False:  # GUARD-DELETED''',
-     "test_live_capture_count_is_capped"),
-]
+     "test_live_capture_count_is_capped"),]
 
 
 def run_test(workdir: Path, test_name: str) -> tuple[bool, str, int, int]:

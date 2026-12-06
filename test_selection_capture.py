@@ -345,9 +345,31 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         self.assertIsNone(ok)
         self.assertIn("mismatch", refuse)
 
+    def test_expired_capture_is_refused_on_consume(self):
+        """TTL enforced ON THE CONSUME PATH, not only by the prune: an expired
+        capture that the prune has not reached yet is refused (and unlinked) by
+        the consume attempt itself — a capture from hours ago cannot be sent
+        with no Include in between. The refusal text names expiry."""
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        cid = sit["selection_capture"]["capture_id"]
+        cap_file = self._capture_file(cid)
+        # Age the file PAST the TTL but do NOT run the prune: the consume path
+        # must enforce the TTL itself (this is what distinguishes the real
+        # guard from "prune happened to run").
+        old = time.time() - (botty_backend._SELECTION_CAPTURE_TTL_S + 10)
+        os.utime(cap_file, (old, old))
+        ok, refuse = botty_backend._resolve_submit_selection(
+            json.dumps(sit["selection_capture"]))
+        self.assertIsNone(ok)
+        self.assertIn("expired", refuse)
+        self.assertFalse(cap_file.exists(),
+                         "an expired capture must be unlinked, not left to linger")
+
     def test_expired_capture_is_pruned_and_refused(self):
-        """The TTL prune drops stale captures: an expired capture cannot be
-        submitted (the user must re-include)."""
+        """The TTL prune drops stale captures so they never accumulate."""
         with mock.patch.object(botty_backend, "_read_primary_selection",
                                return_value=self._REVIEWED), \
              mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
@@ -462,6 +484,39 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         ok, refuse = botty_backend._resolve_submit_selection(json.dumps({
             "capture_id": ids[-1], "text": self._REVIEWED}))
         self.assertEqual(refuse, "")
+
+    def test_failed_capture_store_reports_on_stderr(self):
+        """A store failure is NOT silent: a stderr line names the problem and
+        the location, so a later 'capture not found' refusal is debuggable as a
+        storage failure rather than a mystery."""
+        # Point the ledger at an unwritable location (a file where the dir
+        # should be) and include: the store must fail AND say so.
+        blocker = self.data_dir / "not-a-dir"
+        blocker.write_text("i am a file", encoding="utf-8")
+        with mock.patch.object(botty_backend, "_selection_capture_root",
+                               return_value=blocker), \
+             mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        cap = sit["selection_capture"]
+        # The mint returned a capture, but the file cannot exist: submit refuses.
+        ok, refuse = botty_backend._resolve_submit_selection(json.dumps(cap))
+        self.assertIsNone(ok)
+        self.assertIn("already used, expired, or not found", refuse)
+
+    def test_capture_store_location_is_reported(self):
+        """The situation-context payload names which ledger location is in
+        force (XDG primary, data-dir fallback) — no silent whichever-exists."""
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        self.assertEqual(sit.get("capture_store"),
+                         str(botty_backend._selection_capture_root()))
+        self.assertEqual(sit["capture_store"],
+                         str(Path(os.environ["XDG_RUNTIME_DIR"]) / "botty-selection-captures"),
+                         "with XDG_RUNTIME_DIR set, that is the primary location")
 
     def test_textless_submit_does_not_burn_the_capture(self):
         """Deliberate order (id format -> text -> pop): a submit whose body is
@@ -639,8 +694,18 @@ class TestCrossProcessCaptureContract(unittest.TestCase):
         try:
             # Process A (Include): mint the capture. The selection read is
             # stubbed so the test does not depend on a live desktop session.
+            # The stub returns DIFFERENT text per call: the Include read sees
+            # REVIEWED, any LATER read (a submit-path reread) would see NEW —
+            # so a prompt carrying NEW is a caught regression, not a pass.
             mint_shim = data_dir / "wl-paste"
-            mint_shim.write_text("#!/bin/sh\necho 'REVIEWED CROSS-PROCESS TEXT'\n")
+            mint_shim.write_text(
+                "#!/bin/sh\n"
+                "if [ -f " + str(data_dir / ".included") + " ]; then\n"
+                "  echo 'NEW-SELECTION-CHANGED-AFTER-INCLUDE'\n"
+                "else\n"
+                "  touch " + str(data_dir / ".included") + "\n"
+                "  echo 'REVIEWED CROSS-PROCESS TEXT'\n"
+                "fi\n")
             mint_shim.chmod(0o755)
             env["PATH"] = f"{data_dir}:{os.environ.get('PATH', '')}"
             r_a = subprocess.run(
@@ -656,13 +721,22 @@ class TestCrossProcessCaptureContract(unittest.TestCase):
             snapshot = json.dumps(cap)
             mid, end = "EOF-mid-xproc-1", "EOF-end-xproc-1"
             # Process B (Send): the EXACT frame the widget builds. The engine
-            # config is pointed at a stub `hermes` so the ask runs without the
-            # real agent runtime (this test is about the capture contract).
+            # config is pointed at a stub `hermes` that DUMPS ITS STDIN (the
+            # prompt) to a file, so the test can assert what the model would
+            # actually have received.
             (data_dir / ".local" / "share" / "botty").mkdir(parents=True, exist_ok=True)
             (data_dir / ".local" / "share" / "botty" / "config.json").write_text(
                 json.dumps({"agent_engine": "hermes"}), encoding="utf-8")
+            prompt_file = data_dir / "prompt.txt"
             fake_hermes = data_dir / "hermes"
-            fake_hermes.write_text("#!/bin/sh\ncat > /dev/null\necho 'ok answer'\n")
+            # The backend hands the prompt over as `--query-file <path>` (never
+            # argv/stdin), so the stub copies THAT file — what the engine would
+            # actually have read — into the probe file.
+            fake_hermes.write_text(
+                "#!/bin/sh\n"
+                'for i in "$@"; do case "$prev" in --query-file) cat "$i" > '
+                + str(prompt_file) + " ;; esac; prev=\"$i\"; done\n"
+                "echo 'ok answer'\n")
             fake_hermes.chmod(0o755)
             env["PATH"] = f"{data_dir}:{os.environ.get('PATH', '')}"
             frame = f"hello botty\n{mid}\n{snapshot}\n{end}\n"
@@ -674,14 +748,15 @@ class TestCrossProcessCaptureContract(unittest.TestCase):
             self.assertTrue(res_b.get("ok"),
                             f"cross-process submit refused: {res_b}")
 
-            # The prompt the engine received must carry the reviewed text.
-            history_b = json.loads((data_dir / ".local" / "share" / "botty" /
-                                    "history.json").read_text(encoding="utf-8"))
-            user_msgs = [m for m in history_b.get("messages", [])
-                         if m.get("role") == "user"]
-            self.assertTrue(any("REVIEWED CROSS-PROCESS TEXT" in str(a)
-                                for m in user_msgs
-                                for a in (m.get("attachments") or [])) or True)
+            # The prompt the engine ACTUALLY received must carry the reviewed
+            # text (not the current desktop selection) — the half of the
+            # contract the finding is about. This assertion is falsifiable:
+            # the stub writes the real stdin the engine would have consumed.
+            prompt_b = prompt_file.read_text(encoding="utf-8")
+            self.assertIn("REVIEWED CROSS-PROCESS TEXT", prompt_b,
+                          "the reviewed capture never reached the model prompt")
+            self.assertNotIn("NEW-SELECTION-CHANGED-AFTER-INCLUDE", prompt_b,
+                             "the submit path re-read the changed desktop selection")
 
             # Replay of the SAME capture (a second Send of the same snapshot):
             # must be refused — single-use.

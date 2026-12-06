@@ -3137,8 +3137,13 @@ def _store_selection_capture(cid: str, text: str) -> bool:
     Per the capture-store spec: dir 0700 user-owned, file created
     O_CREAT|O_EXCL|O_NOFOLLOW at 0600 holding {id, sha256(text), text, created},
     fsync'd before the name is returned. Never through an existing path, never
-    a reused id. Returns False when the capture could not be stored (the
-    include flow then simply has no capture to hand back).
+    a reused id. Returns False when the capture could not be stored.
+
+    A False return is NOT silent: a one-line stderr note says the capture could
+    not be persisted (and which location was attempted) — otherwise the include
+    flow hands the widget a capture whose file does not exist, and the user
+    later reads "capture already used, expired, or not found" for what was a
+    storage failure. That debugging session is what the stderr line prevents.
     """
     _prune_selection_captures()
     path = _capture_file_path(cid)
@@ -3146,6 +3151,9 @@ def _store_selection_capture(cid: str, text: str) -> bool:
         root = path.parent
         root.mkdir(parents=True, exist_ok=True)
         if not _check_capture_dir(root):
+            print(f"botty: could not persist the selection capture: ledger dir "
+                  f"{root} is not a private user-owned directory",
+                  file=sys.stderr)
             return False
         payload = json.dumps({
             "capture_id": cid,
@@ -3163,9 +3171,20 @@ def _store_selection_capture(cid: str, text: str) -> bool:
         finally:
             os.close(fd)
         return True
-    except FileExistsError:
+    except FileExistsError as e:
+        # Distinguish a real id collision from the ledger path itself being a
+        # non-directory (mkdir of a path that is a file raises this too).
+        if path.parent.is_file():
+            print(f"botty: could not persist the selection capture: ledger "
+                  f"location {path.parent} is a file, not a directory",
+                  file=sys.stderr)
+        else:
+            print(f"botty: could not persist the selection capture {cid[:8]}…: "
+                  "an entry with that id already exists", file=sys.stderr)
         return False
-    except OSError:
+    except OSError as e:
+        print(f"botty: could not persist the selection capture at {path}: {e}",
+              file=sys.stderr)
         return False
 
 
@@ -3173,11 +3192,16 @@ def _pop_selection_capture(cid: str) -> Optional[Dict[str, Any]]:
     """Consume a capture EXACTLY once: unlink the name, then read the fd.
 
     Spec order: open O_RDONLY|O_NOFOLLOW, fstat (regular file, our uid, 0600,
-    nlink==1), unlink immediately, read from the held descriptor. Unlinking
-    before the read is what makes the consume atomic across processes: a second
-    Send fails at open (the name is gone) and nothing can swap the file between
-    check and read. A read-then-unlink order would let two concurrent Sends
-    both succeed.
+    nlink==1, within the TTL), unlink immediately, read from the held
+    descriptor. Unlinking before the read is what makes the consume atomic
+    across processes: a second Send fails at open (the name is gone) and
+    nothing can swap the file between check and read. A read-then-unlink order
+    would let two concurrent Sends both succeed.
+
+    The TTL is enforced HERE (fstat mtime vs _SELECTION_CAPTURE_TTL_S), not
+    only in the prune: an old-but-unpruned capture is refused and unlinked on
+    the consume attempt itself. The prune on this path additionally bounds
+    growth from captures minted but never sent.
     """
     _prune_selection_captures()
     try:
@@ -3201,6 +3225,16 @@ def _pop_selection_capture(cid: str) -> Optional[Dict[str, Any]]:
                 or st.st_uid != os.getuid()
                 or stat.S_IMODE(st.st_mode) != 0o600
                 or st.st_nlink != 1):
+            return None
+        # TTL enforced HERE, on the consume path (not just the prune): a capture
+        # created at T must not stay consumable hours later with no Include in
+        # between. The fstat mtime is the authoritative stamp — a hostable clock
+        # skew between write and read still measures the file's own age.
+        if time.time() - st.st_mtime > _SELECTION_CAPTURE_TTL_S:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
             return None
         # The name is consumed NOW: from here the capture is spendable once.
         try:
@@ -3375,6 +3409,10 @@ def get_targeted_situation_context(capture_selection: bool = True,
             "capture_id": cid,
             "text": selection,
         }
+        # Say which ledger location is in force (XDG_RUNTIME_DIR primary,
+        # data-dir fallback): visible in the situation-context payload instead
+        # of a silent whichever-exists pick.
+        out["capture_store"] = str(_selection_capture_root())
         # File-backed ledger: the widget's Send is a DIFFERENT process, so the
         # capture must live on disk (0600, O_EXCL, hash-bound, TTL-pruned,
         # single-use) for the submit path to consume. A module-level dict is

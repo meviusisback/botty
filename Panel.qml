@@ -256,6 +256,10 @@ Panel {
   // hand the next Send an earlier capture).
   property int captureRequestSeq: 0
   property string pendingCaptureRequestId: ""
+  // The 32-hex ledger id minted at include time. Knowing it before the reply
+  // lets a close unlink the capture file by name, even while the include is
+  // still in flight (HANCORE round 3).
+  property string pendingCaptureId: ""
   property string pendingIpcRequestId: ""
   property string stagedCaptureRequestId: ""
   // Query staged by an IPC captureAndAsk verb: it is sent by the situation
@@ -455,6 +459,26 @@ Panel {
     return "capture-" + Date.now().toString(36) + "-" + String(root.captureRequestSeq)
   }
 
+  function newCaptureId() {
+    // 32 hex chars, validated by the backend before it becomes a filename.
+    // It names a 0600 file inside the 0700 ledger dir: an opaque local path,
+    // not a secret, so the request token's Math.random source is sufficient.
+    var seed = "botty-capture-" + Date.now() + "-" + Math.random() + "-"
+      + Math.random() + "-" + String(root.captureRequestSeq + 1)
+    return String(Qt.md5(seed)).toLowerCase()
+  }
+
+  function cancelCaptureNow(cid) {
+    // Unlink by name only: the backend never reads or parses the capture text.
+    // A missing file is success, so a double close or an already-consumed Send
+    // is not an error.
+    if (!cid) return
+    cancelCaptureProc.command = ["python3", root.scriptPath(), "cancel-capture",
+                                 "--id", String(cid)]
+    cancelCaptureProc.running = false
+    cancelCaptureProc.running = true
+  }
+
   function captureReplyMatches(data) {
     // No pending request or a mismatched id: this reply belongs to an earlier
     // include (or none) and must be discarded, never adopted.
@@ -463,9 +487,15 @@ Panel {
   }
 
   function cancelPendingCaptureRequest() {
-    // Cancelling an include invalidates BOTH its reply and any query an IPC
-    // captureAndAsk staged for it.
+    // Cancelling an include invalidates its reply, its ledger file and any
+    // query an IPC captureAndAsk staged for it. The id is taken and handed to
+    // the backend BEFORE the QML state is cleared: there is no moment where
+    // the panel has forgotten the id while the capture file still exists.
+    var cid = String(root.pendingCaptureId
+                     || (root.selectionCapture && root.selectionCapture.capture_id) || "")
+    if (cid.length > 0) root.cancelCaptureNow(cid)
     root.pendingCaptureRequestId = ""
+    root.pendingCaptureId = ""
     root.pendingIpcRequestId = ""
     root.pendingIpcQuery = ""
     root.stagedCaptureRequestId = ""
@@ -480,28 +510,20 @@ Panel {
     // staged capture, the Include chip and the chip's payload are cleared with
     // it: nothing is left for a Send, and a reopened panel needs a fresh
     // Include before it can send Desktop Context (HANCORE round 3, class 1).
-    var rid = String(root.pendingCaptureRequestId || root.stagedCaptureRequestId
-                     || root.pendingIpcRequestId || "")
-    // Stop an include still running: its file must not be minted after the
-    // discard below. Any file it already wrote is revoked and removed.
+    // Stop an include still running first, then cancelPendingCaptureRequest()
+    // takes the id and unlinks the ledger file before clearing QML state.
     if (situationProc.running) situationProc.running = false
     root.cancelPendingCaptureRequest()
     root.situationContextEnabled = false
     root.situationData = null
-    if (rid.length > 0) {
-      // The request identity is invalidated on the backend too: the stored
-      // capture for this include is revoked and deleted, so the file is gone
-      // or unusable even if the reply lands after this close.
-      discardCaptureProc.command = ["python3", root.scriptPath(), "discard-capture",
-                                    "--request-id", rid]
-      discardCaptureProc.running = false
-      discardCaptureProc.running = true
-    }
   }
 
   function fetchSituationContext(isIpc) {
     // Every include is a NEW request: whatever an earlier action staged is no
     // longer sendable. Until THIS reply arrives there is no capture for Send.
+    var previousCid = String(root.pendingCaptureId
+                             || (root.selectionCapture && root.selectionCapture.capture_id) || "")
+    if (previousCid.length > 0) root.cancelCaptureNow(previousCid)
     root.selectionCapture = null
     root.stagedCaptureRequestId = ""
     if (isIpc !== true) {
@@ -513,9 +535,14 @@ Panel {
     root.situationContextEnabled = true
     root.screenContextEnabled = false
     var rid = root.newCaptureRequestId()
+    // The widget mints the ledger id now, so a close while this request is in
+    // flight knows which file to unlink (cancel-capture --id).
+    var cid = root.newCaptureId()
     root.pendingCaptureRequestId = rid
+    root.pendingCaptureId = cid
     if (isIpc === true) root.pendingIpcRequestId = rid
-    situationProc.command = ["python3", root.scriptPath(), "situation-context", "--request-id", rid]
+    situationProc.command = ["python3", root.scriptPath(), "situation-context",
+                             "--request-id", rid, "--capture-id", cid]
     situationProc.running = false
     situationProc.running = true
   }
@@ -1202,7 +1229,9 @@ Panel {
         // started is discarded whole (never promoted to the current composer).
         if (!root.captureReplyMatches(data)) return
         var rid = String(root.pendingCaptureRequestId)
+        var cid = String(root.pendingCaptureId || "")
         root.pendingCaptureRequestId = ""
+        root.pendingCaptureId = ""
         if (!data.ok) {
           // A failed include clears the staged capture and any IPC query bound
           // to it: the next Send is refused, never given an earlier capture.
@@ -1229,7 +1258,9 @@ Panel {
         // the user chose to include. The stamped id travels with the composer
         // state and the submit hands the captured value back — Send never
         // re-reads the selection (HANCORE #16527).
-        if (data.selection && data.selection.length > 0 && data.selection_capture && data.selection_capture.capture_id) {
+        if (data.selection && data.selection.length > 0 && data.selection_capture
+            && data.selection_capture.capture_id
+            && String(data.selection_capture.capture_id) === cid) {
           root.selectionCapture = {
             capture_id: String(data.selection_capture.capture_id),
             text: String(data.selection_capture.text || data.selection),
@@ -1257,13 +1288,13 @@ Panel {
 
   Process {
     onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: discardCaptureProc
-    command: ["python3", root.scriptPath(), "discard-capture"]
+    id: cancelCaptureProc
+    command: ["python3", root.scriptPath(), "cancel-capture"]
     stdout: StdioCollector {
       waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(discardCaptureProc) }
-      // The answer is only a count; the durable effect is the file removal and
-      // the revocation marker on the backend. Nothing to mirror into the UI.
+      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(cancelCaptureProc) }
+      // Unlink result only; the durable effect is the file disappearing. A
+      // missing file is success (double close / already-consumed Send).
       onStreamFinished: {}
     }
   }

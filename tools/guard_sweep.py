@@ -185,39 +185,39 @@ GUARDS = [
      '''    wav = Path(_voice_wav_file()).absolute()  # GUARD-DELETED''',
      "test_start_refuses_when_no_private_capture_path_resolves"),
 
-    # --- round-three guards (closing the panel invalidates the request) ------
-    ("close revokes the request before deleting its capture",
-     '''    _revoke_selection_request(key)
-    removed = 0''',
-     '''    removed = 0  # GUARD-DELETED (no revocation marker)''',
-     "test_revoked_request_makes_a_late_written_capture_unusable"),
+    # --- round-three guards (closing the panel unlinks the stored capture) ---
+    ("capture id is validated before it becomes a filename",
+     '''    if not _SELECTION_CAPTURE_ID_RE.match(cid):
+        raise ValueError("invalid capture id")''',
+     '''    if False:  # GUARD-DELETED (unvalidated path)
+        raise ValueError("invalid capture id")''',
+     "test_cancel_capture_rejects_non_hex_id_before_path_use"),
 
-    ("close deletes the stored capture for the request",
-     '''                if isinstance(data, dict) and _clean_request_id(data.get("request_id")) == key:
-                    path.unlink(missing_ok=True)
-                    removed += 1''',
-     '''                if isinstance(data, dict) and _clean_request_id(data.get("request_id")) == key:
-                    pass  # GUARD-DELETED (file kept)''',
-     "test_discard_capture_removes_the_stored_file_for_its_request"),
+    ("cancel-capture unlinks the capture file",
+     '''        os.unlink(path)
+        return {"ok": True, "removed": True}''',
+     '''        pass  # GUARD-DELETED (file kept)
+        return {"ok": True, "removed": True}''',
+     "test_cancel_capture_unlinks_without_reading_the_text"),
 
-    ("revoked request refuses a late store",
-     '''    if request_key and _is_selection_request_revoked(request_key):
-        return False''',
-     '''    if False:  # GUARD-DELETED (late store allowed)
-        return False''',
-     "test_revoked_request_cannot_store_a_late_capture"),
+    ("cancel-capture missing file is success",
+     '''    except FileNotFoundError:
+        return {"ok": True, "removed": False}''',
+     '''    except FileNotFoundError:
+        raise  # GUARD-DELETED''',
+     "test_cancel_capture_missing_file_and_double_cancel_are_not_errors"),
 
-    ("revoked request makes a late-written capture unusable",
-     '''    if _is_selection_request_revoked(cap.get("request_id")):
-        return None''',
-     '''    if False:  # GUARD-DELETED (late file consumed)
-        return None''',
-     "test_revoked_request_makes_a_late_written_capture_unusable"),
+    ("cancel-capture reports a real unlink failure",
+     '''        print(f"botty: could not cancel the selection capture {value[:8]}…: {e}",
+              file=sys.stderr)''',
+     '''        pass  # GUARD-DELETED (silent failure)''',
+     "test_cancel_capture_reports_a_real_unlink_failure"),
 
-    ("include stores the request id with its capture",
-     '''            _store_selection_capture(cid, selection, request_id=request_id)''',
-     '''            _store_selection_capture(cid, selection)  # GUARD-DELETED''',
-     "test_include_time_capture_records_the_request_id_for_close"),]
+    ("situation-context stores under the widget capture id",
+     '''            out = get_targeted_situation_context(
+                capture_id=str(capture_id) if capture_id is not None else None)''',
+     '''            out = get_targeted_situation_context()  # GUARD-DELETED''',
+     "test_include_time_capture_uses_the_widget_capture_id"),]
 
 # QML guard name -> (old snippet, replacement, test that MUST fail). The widget
 # guard is executable too: test_panel_capture_close.js lifts the real functions
@@ -229,6 +229,18 @@ QML_GUARDS = [
      '''      root.endCaptureConsent()
       root.releasePromptFocus()''',
      '''      root.releasePromptFocus()  // GUARD-DELETED''',
+     "test_close_with_a_capture_in_flight_discards_the_late_reply"),
+
+    ("qml close unlinks the pending capture by id",
+     '''    if (cid.length > 0) root.cancelCaptureNow(cid)''',
+     '''    // GUARD-DELETED (file survives the close)''',
+     "test_close_with_a_capture_in_flight_discards_the_late_reply"),
+
+    ("qml include hands the ledger id to situation-context",
+     '''    situationProc.command = ["python3", root.scriptPath(), "situation-context",
+                             "--request-id", rid, "--capture-id", cid]''',
+     '''    situationProc.command = ["python3", root.scriptPath(), "situation-context",
+                             "--request-id", rid]  // GUARD-DELETED''',
      "test_close_with_a_capture_in_flight_discards_the_late_reply"),
 
     ("qml close turns the Include chip off (stale chip survives the close)",

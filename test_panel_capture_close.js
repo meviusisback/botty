@@ -8,6 +8,7 @@
 // Run: node test_panel_capture_close.js [path/to/Panel.qml]
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const panelPath = process.argv[2]
   ? path.resolve(process.argv[2])
@@ -74,6 +75,8 @@ function handlerBody(marker, afterIndex) {
 
 const FUNCTIONS = [
   'newCaptureRequestId',
+  'newCaptureId',
+  'cancelCaptureNow',
   'captureReplyMatches',
   'cancelPendingCaptureRequest',
   'endCaptureConsent',
@@ -103,31 +106,34 @@ function makeWorld() {
     scrolls: 0,
     focuses: 0,
     sendAttempts: 0,
-    discardCommands: []
+    cancelCommands: []
   };
   const situationProc = { running: false, command: null };
   const captureProc = { running: false, command: null };
   const askProc = { running: false, command: null };
   const refuseProc = { running: false, command: null };
   const promptInput = { text: '', focus: false };
-  const Qt = { callLater: function(fn) { fn(); } };
+  const Qt = {
+    callLater: function(fn) { fn(); },
+    md5: function(s) { return crypto.createHash('md5').update(String(s)).digest('hex'); }
+  };
   const focusTimer = { start: function() {}, stop: function() {} };
   const backendPath = process.env.BOTTY_TEST_BACKEND || '';
-  const discardCaptureProc = {
+  const cancelCaptureProc = {
     _running: false,
     command: null,
     get running() { return this._running; },
     set running(value) {
       this._running = value;
       if (!value || !this.command) return;
-      flags.discardCommands.push(this.command.slice());
-      // Integration mode: run the real backend discard command so the test
+      flags.cancelCommands.push(this.command.slice());
+      // Integration mode: run the real backend cancel command so the test
       // covers the stored capture file, not just the widget state.
       if (backendPath) {
         const res = require('child_process').spawnSync(this.command[0], this.command.slice(1),
                                                        { encoding: 'utf8' });
         if (res.status !== 0) {
-          throw new Error('discard-capture failed: ' + (res.stderr || res.stdout));
+          throw new Error('cancel-capture failed: ' + (res.stderr || res.stdout));
         }
       }
     }
@@ -145,6 +151,7 @@ function makeWorld() {
     selectionCapture: null,
     captureRequestSeq: 0,
     pendingCaptureRequestId: '',
+    pendingCaptureId: '',
     pendingIpcRequestId: '',
     stagedCaptureRequestId: '',
     pendingIpcQuery: '',
@@ -172,9 +179,9 @@ function makeWorld() {
 
   const api = new Function(
     'root', 'situationProc', 'captureProc', 'askProc', 'refuseProc',
-    'discardCaptureProc', 'promptInput', 'Qt', 'focusTimer',
+    'cancelCaptureProc', 'promptInput', 'Qt', 'focusTimer',
     harnessSource
-  )(root, situationProc, captureProc, askProc, refuseProc, discardCaptureProc,
+  )(root, situationProc, captureProc, askProc, refuseProc, cancelCaptureProc,
     promptInput, Qt, focusTimer);
 
   FUNCTIONS.forEach(function(name) { root[name] = api[name]; });
@@ -190,6 +197,16 @@ function makeWorld() {
   } else {
     root.newCaptureRequestId = api.newCaptureRequestId;
   }
+  if (process.env.BOTTY_TEST_CAPTURE_ID) {
+    const fixedCid = process.env.BOTTY_TEST_CAPTURE_ID;
+    let fixedCidUsed = false;
+    root.newCaptureId = function() {
+      if (!fixedCidUsed) { fixedCidUsed = true; return fixedCid; }
+      return api.newCaptureId();
+    };
+  } else {
+    root.newCaptureId = api.newCaptureId;
+  }
   const extractedSend = api.sendQuery;
   root.sendQuery = function() {
     flags.sendAttempts++;
@@ -197,7 +214,7 @@ function makeWorld() {
   };
   return { root: root, api: api, flags: flags, situationProc: situationProc,
            captureProc: captureProc, askProc: askProc, refuseProc: refuseProc,
-           discardCaptureProc: discardCaptureProc, promptInput: promptInput };
+           cancelCaptureProc: cancelCaptureProc, promptInput: promptInput };
 }
 
 // --- checks ----------------------------------------------------------------
@@ -217,11 +234,14 @@ function openPanel(world) {
 // The helper function creates a real staged capture (the shape the backend
 // returns), keyed to whatever request the widget has pending.
 function deliverInclude(world, requestId, text, captureId) {
+  // The real backend stores under the widget-minted capture id; use the
+  // pending id whenever there is one so adoption (which now verifies it) works.
+  const cid = world.root.pendingCaptureId || captureId;
   world.api.__deliverSituationReply(JSON.stringify({
     ok: true,
     request_id: requestId,
     selection: text,
-    selection_capture: { capture_id: captureId, text: text }
+    selection_capture: { capture_id: cid, text: text }
   }));
 }
 
@@ -237,6 +257,11 @@ if (!integration) {
   check('include starts a pending request and turns the chip on',
         rid !== '' && w.root.situationContextEnabled === true && w.root.selectionCapture === null,
         { rid: rid, chip: w.root.situationContextEnabled });
+  check('include mints and hands the ledger id to situation-context',
+        /^[0-9a-f]{32}$/.test(w.root.pendingCaptureId) &&
+        w.situationProc.command.indexOf('--capture-id') !== -1 &&
+        w.situationProc.command.indexOf(w.root.pendingCaptureId) !== -1,
+        { cid: w.root.pendingCaptureId, command: w.situationProc.command });
 
   w.root.opened = false;
   w.api.__onOpenedChanged();
@@ -344,6 +369,7 @@ if (!integration) {
   openPanel(w);
   w.root.fetchSituationContext(false);
   const rid = w.root.pendingCaptureRequestId;
+  const cid = w.root.pendingCaptureId;
   if (captureFile) {
     check('stored capture exists while the include is in flight', fs.existsSync(captureFile));
   }
@@ -352,19 +378,29 @@ if (!integration) {
   // the backend-stored capture for that request.
   w.root.opened = false;
   w.api.__onOpenedChanged();
-  check('step 1 close clears the request id, staged capture and chip',
-        w.root.pendingCaptureRequestId === '' && w.root.stagedCaptureRequestId === '' &&
-        w.root.selectionCapture === null && w.root.situationContextEnabled === false,
-        { pending: w.root.pendingCaptureRequestId, staged: w.root.stagedCaptureRequestId,
-          capture: w.root.selectionCapture, chip: w.root.situationContextEnabled });
-  const discard = w.flags.discardCommands[0] || [];
-  check('step 1 close revokes and discards the stored capture for that request',
-        discard.indexOf('discard-capture') !== -1 && discard.indexOf(rid) !== -1,
-        { command: discard, rid: rid });
+  check('step 1 close clears the request id, capture id, staged capture and chip',
+        w.root.pendingCaptureRequestId === '' && w.root.pendingCaptureId === '' &&
+        w.root.stagedCaptureRequestId === '' && w.root.selectionCapture === null &&
+        w.root.situationContextEnabled === false,
+        { pending: w.root.pendingCaptureRequestId, cid: w.root.pendingCaptureId,
+          staged: w.root.stagedCaptureRequestId, capture: w.root.selectionCapture,
+          chip: w.root.situationContextEnabled });
+  const cancel = w.flags.cancelCommands[0] || [];
+  check('step 1 close unlinks the stored capture by its id',
+        cancel.indexOf('cancel-capture') !== -1 && cancel.indexOf('--id') !== -1 &&
+        cancel.indexOf(cid) !== -1,
+        { command: cancel, cid: cid });
   if (captureFile) {
     check('step 1 close removes the stored capture file', !fs.existsSync(captureFile),
           { file: captureFile });
   }
+
+  // A double close has no pending id left, must not spawn another cancel, and
+  // must not throw (the backend also treats a missing file as success).
+  w.api.__onOpenedChanged();
+  check('double close after the file is gone is a harmless no-op',
+        w.flags.cancelCommands.length === 1,
+        { commands: w.flags.cancelCommands });
 
   // Step 2: the reply for the invalidated request arrives late. It is discarded
   // without being read into the composer and nothing is sent.

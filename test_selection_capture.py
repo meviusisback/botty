@@ -43,6 +43,16 @@ is a summary; the harness is the gate. Guards covered:
   test_live_capture_count_is_capped
 - include reply echoes the include request id (a late reply cannot be bound):
   test_situation_context_reply_echoes_the_include_request_id
+- capture id validated before it becomes a filename:
+  test_cancel_capture_rejects_non_hex_id_before_path_use
+- cancel-capture unlinks without reading the text:
+  test_cancel_capture_unlinks_without_reading_the_text
+- cancel-capture missing file is success:
+  test_cancel_capture_missing_file_and_double_cancel_are_not_errors
+- cancel-capture reports a real unlink failure:
+  test_cancel_capture_reports_a_real_unlink_failure
+- include stores under the widget capture id (so close can cancel it):
+  test_include_time_capture_uses_the_widget_capture_id
 """
 import hashlib
 import io
@@ -283,19 +293,21 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         self.assertTrue(sit.get("ok"), sit)
         self.assertEqual(sit.get("request_id"), "capture-request-A")
 
-    def test_include_time_capture_records_the_request_id_for_close(self):
-        """The stored capture carries its include request id, so close can
-        revoke exactly that capture and remove exactly that file."""
+    def test_include_time_capture_uses_the_widget_capture_id(self):
+        """The widget mints the 32-hex ledger id at include time and passes it
+        to situation-context, so a close knows which file to unlink even while
+        the reply is in flight."""
         rid = "capture-request-fixture-1"
+        cid = "12" * 16
         with mock.patch.object(botty_backend, "_read_primary_selection",
                                return_value=self._REVIEWED), \
              mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
-            sit = botty_backend._situation_context_payload(rid)
-        cid = sit["selection_capture"]["capture_id"]
+            sit = botty_backend._situation_context_payload(rid, cid)
+        self.assertEqual(sit["selection_capture"]["capture_id"], cid)
         cap_file = self._capture_file(cid)
-        stored = json.loads(cap_file.read_text(encoding="utf-8"))
-        self.assertEqual(stored.get("request_id"), rid)
-        self.assertEqual(botty_backend._discard_selection_captures_for_request(rid), 1)
+        self.assertTrue(cap_file.exists())
+        result = botty_backend._cancel_selection_capture(cid)
+        self.assertEqual(result, {"ok": True, "removed": True})
         self.assertFalse(cap_file.exists())
 
     def test_situation_context_failure_reply_still_echoes_request_id(self):
@@ -453,57 +465,61 @@ class TestSelectionCaptureBinding(unittest.TestCase):
             json.dumps(sit["selection_capture"]))
         self.assertEqual(refuse, "")
 
-    def test_discard_capture_removes_the_stored_file_for_its_request(self):
-        """Closing an include invalidates the stored capture for its request:
-        the ledger file is gone, and the old snapshot is refused afterwards."""
-        rid = "capture-discard-test-1"
+    def test_cancel_capture_unlinks_without_reading_the_text(self):
+        """cancel-capture removes the file by name; its contents are never
+        parsed, so even a non-JSON file at the ledger name is unlinked."""
         cid = "ab" * 16
-        self.assertTrue(botty_backend._store_selection_capture(
-            cid, self._REVIEWED, request_id=rid))
         cap_file = self._capture_file(cid)
-        self.assertTrue(cap_file.exists())
-        removed = botty_backend._discard_selection_captures_for_request(rid)
-        self.assertEqual(removed, 1)
-        self.assertFalse(cap_file.exists())
-        ok, refuse = botty_backend._resolve_submit_selection(json.dumps({
-            "capture_id": cid, "text": self._REVIEWED}))
-        self.assertIsNone(ok)
-        self.assertIn("already used, expired, or not found", refuse)
-
-    def test_revoked_request_cannot_store_a_late_capture(self):
-        """A situation-context process that finishes after the close must not
-        leave a consumable capture behind: the revoked request id refuses the
-        store even before/after the file scan."""
-        rid = "capture-revoked-before-store"
-        cid = "cd" * 16
-        self.assertTrue(botty_backend._revoke_selection_request(rid))
-        self.assertFalse(botty_backend._store_selection_capture(
-            cid, self._REVIEWED, request_id=rid))
-        self.assertFalse(self._capture_file(cid).exists())
-
-    def test_revoked_request_makes_a_late_written_capture_unusable(self):
-        """Even if a capture file reappears after the discard scan (the exact
-        in-flight race), the revocation marker makes the submit refuse it."""
-        rid = "capture-revoked-late-write"
-        cid = "ef" * 16
-        # The close path itself (not a direct marker write) must revoke first:
-        # there is no capture file yet, exactly like a situation-context process
-        # that has not finished when the panel closes.
-        self.assertEqual(botty_backend._discard_selection_captures_for_request(rid), 0)
-        cap_file = self._capture_file(cid)
-        cap_file.write_text(json.dumps({
-            "capture_id": cid,
-            "sha256": hashlib.sha256(self._REVIEWED.encode()).hexdigest(),
-            "text": self._REVIEWED,
-            "request_id": rid,
-            "created": time.time(),
-        }), encoding="utf-8")
+        cap_file.parent.mkdir(parents=True, exist_ok=True)
+        cap_file.write_bytes(b"NOT JSON AND MUST NEVER BE READ")
         os.chmod(cap_file, 0o600)
+        result = botty_backend._cancel_selection_capture(cid)
+        self.assertEqual(result, {"ok": True, "removed": True})
+        self.assertFalse(cap_file.exists())
+
+    def test_cancel_capture_rejects_non_hex_id_before_path_use(self):
+        """An id must be 32 lowercase hex before it becomes a filename; a
+        traversal/other form is refused with a fixed message."""
+        for bad in ("../../etc/passwd", "abc", "AB" * 16, "g" * 32):
+            result = botty_backend._cancel_selection_capture(bad)
+            self.assertFalse(result.get("ok"), (bad, result))
+            self.assertEqual(result.get("error"),
+                             "Invalid capture id: expected 32 hexadecimal characters.")
+
+    def test_cancel_capture_missing_file_and_double_cancel_are_not_errors(self):
+        """Double close, or a Send that already consumed the capture, must not
+        read as a failure: a missing file is success."""
+        cid = "cd" * 16
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            first = botty_backend._cancel_selection_capture(cid)
+            second = botty_backend._cancel_selection_capture(cid)
+        self.assertEqual(first, {"ok": True, "removed": False})
+        self.assertEqual(second, {"ok": True, "removed": False})
+        self.assertEqual(stderr.getvalue(), "")
+
+        # Already consumed by Send: resolve pops the file, a later cancel is
+        # still a clean no-op.
+        self.assertTrue(botty_backend._store_selection_capture(cid, self._REVIEWED))
         ok, refuse = botty_backend._resolve_submit_selection(json.dumps({
             "capture_id": cid, "text": self._REVIEWED}))
-        self.assertIsNone(ok)
-        self.assertIn("already used, expired, or not found", refuse)
-        self.assertFalse(cap_file.exists(), "the late file must be unlinked")
+        self.assertEqual(refuse, "")
+        self.assertEqual(botty_backend._cancel_selection_capture(cid),
+                         {"ok": True, "removed": False})
+
+    def test_cancel_capture_reports_a_real_unlink_failure(self):
+        """A real unlink failure (a directory at the ledger name) is the one
+        case that says something, and it stays on stderr."""
+        cid = "ef" * 16
+        cap_file = self._capture_file(cid)
+        cap_file.parent.mkdir(parents=True, exist_ok=True)
+        cap_file.mkdir()
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            result = botty_backend._cancel_selection_capture(cid)
+        self.assertFalse(result.get("ok"), result)
+        self.assertIn("could not cancel the selection capture", stderr.getvalue())
+        cap_file.rmdir()
 
     def test_tampered_capture_file_is_refused(self):
         """A capture whose text does not match its stored hash (edited on disk)
@@ -1043,13 +1059,13 @@ class TestQMLSubmitPathWiring(unittest.TestCase):
         self.assertIn("root.selectionCapture = null", cancel)
 
 
-class TestQMLCloseRevokesStoredCapture(unittest.TestCase):
+class TestQMLCloseUnlinksStoredCapture(unittest.TestCase):
     """The amended class-1 gate, end to end: Panel.qml close + real ledger.
 
     One scenario, three steps: close with a capture in flight, deliver the late
     reply, reopen and Send. The Panel half is the real code lifted by the JS
     harness; the stored-capture half is the real backend CLI, so the file that
-    the include minted must be gone (and the request revoked) after the close.
+    the include minted must be gone after the close.
     """
 
     def test_three_step_close_late_reply_reopen_send(self):
@@ -1069,14 +1085,14 @@ class TestQMLCloseRevokesStoredCapture(unittest.TestCase):
                 rid = "capture-qml-three-step"
                 cid = "ac" * 16
                 text = "REVIEWED-THREE-STEP-TEXT"
-                self.assertTrue(botty_backend._store_selection_capture(
-                    cid, text, request_id=rid))
+                self.assertTrue(botty_backend._store_selection_capture(cid, text))
                 cap_file = botty_backend._capture_file_path(cid)
                 self.assertTrue(cap_file.exists())
 
                 env = dict(os.environ)
                 env["BOTTY_TEST_BACKEND"] = str(backend)
                 env["BOTTY_TEST_REQUEST_ID"] = rid
+                env["BOTTY_TEST_CAPTURE_ID"] = cid
                 env["BOTTY_TEST_CAPTURE_FILE"] = str(cap_file)
                 result = subprocess.run([node, str(script), str(panel)],
                                         capture_output=True, text=True,
@@ -1090,24 +1106,21 @@ class TestQMLCloseRevokesStoredCapture(unittest.TestCase):
                               result.stdout)
                 self.assertIn("step 3 Send without a fresh Include still refuses",
                               result.stdout)
-                # The close really invalidated the ledger: the file is gone.
+                # The close really removed the ledger file.
                 self.assertFalse(cap_file.exists())
 
-                # Even a writer that reappears after the discard scan (the exact
-                # in-flight race) cannot make that request consumable again.
-                cap_file.write_text(json.dumps({
-                    "capture_id": cid,
-                    "sha256": hashlib.sha256(text.encode()).hexdigest(),
-                    "text": text,
-                    "request_id": rid,
-                    "created": time.time(),
-                }), encoding="utf-8")
-                os.chmod(cap_file, 0o600)
+                # Double close after the file is already gone is a clean no-op.
+                self.assertEqual(botty_backend._cancel_selection_capture(cid),
+                                 {"ok": True, "removed": False})
+
+                # A capture already consumed by a successful Send also cancels
+                # as a no-op, never as an error.
+                self.assertTrue(botty_backend._store_selection_capture(cid, text))
                 ok, refuse = botty_backend._resolve_submit_selection(json.dumps({
                     "capture_id": cid, "text": text}))
-                self.assertIsNone(ok)
-                self.assertIn("already used, expired, or not found", refuse)
-                self.assertFalse(cap_file.exists())
+                self.assertEqual(refuse, "")
+                self.assertEqual(botty_backend._cancel_selection_capture(cid),
+                                 {"ok": True, "removed": False})
             finally:
                 botty_backend.SELECTION_CAPTURE_DIR = old_dir
                 if old_xdg is None:

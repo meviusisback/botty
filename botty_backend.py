@@ -3183,6 +3183,10 @@ _SELECTION_CAPTURE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # A capture is a review-now-send-now contract: past the TTL it is refused with
 # a fixed message (never interpolated with screen content) and pruned.
 _SELECTION_CAPTURE_TTL_S = 120
+# A revoked include must stay revoked longer than the widget's 300 s helper
+# watchdog: a situation-context process that was already running at close could
+# otherwise finish after the marker aged out and mint a fresh capture file.
+_SELECTION_REVOCATION_TTL_S = 600
 # A few live captures is all a working widget needs; a stuck widget looping
 # Include must not be able to fill the directory.
 _MAX_LIVE_SELECTION_CAPTURES = 8
@@ -3233,6 +3237,123 @@ def _check_capture_dir(dir_path: Path) -> bool:
         return False
 
 
+def _clean_request_id(request_id: Optional[str]) -> str:
+    """Request ids are data (compared, never a path); bound them anyway."""
+    if request_id is None:
+        return ""
+    return str(request_id)[:128]
+
+
+def _revoked_request_path(request_id: str) -> Optional[Path]:
+    key = _clean_request_id(request_id)
+    if not key:
+        return None
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return _selection_capture_root() / f"revoked-{digest}.revoked"
+
+
+def _is_selection_request_revoked(request_id: str) -> bool:
+    """True while a closed include's request id is still revoked.
+
+    Closing the panel is a capture event: the widget tells the backend to
+    discard the request. A revocation marker is written BEFORE the capture
+    file is removed, so a reply whose `situation-context` process finishes
+    later cannot leave a consumable capture behind — it either finds the
+    marker at store time or the submit path refuses the file by its stored
+    request id. Markers age out with the capture TTL.
+    """
+    path = _revoked_request_path(request_id)
+    if path is None:
+        return False
+    try:
+        st = path.lstat()
+        if (not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.getuid()
+                or stat.S_IMODE(st.st_mode) != 0o600
+                or st.st_nlink != 1):
+            return False
+        if time.time() - st.st_mtime > _SELECTION_REVOCATION_TTL_S:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _revoke_selection_request(request_id: str) -> bool:
+    key = _clean_request_id(request_id)
+    path = _revoked_request_path(key)
+    if path is None:
+        return False
+    try:
+        root = path.parent
+        root.mkdir(parents=True, exist_ok=True)
+        if not _check_capture_dir(root):
+            return False
+        payload = json.dumps({"request_id": key, "revoked_at": time.time()})
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, payload.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
+def _discard_selection_captures_for_request(request_id: str) -> int:
+    """Invalidate every capture minted for one include request.
+
+    Called when the user closes/dismisses the panel. The request id is revoked
+    first (see _is_selection_request_revoked), then matching ledger files are
+    removed. Returns the number of files removed; an already-revoked request
+    is still revoked even if the file was written after the scan.
+    """
+    key = _clean_request_id(request_id)
+    if not key:
+        return 0
+    _revoke_selection_request(key)
+    removed = 0
+    try:
+        root = _selection_capture_root()
+        if not _check_capture_dir(root):
+            return 0
+        for path in root.glob("*.json"):
+            try:
+                st0 = path.lstat()
+                if (not stat.S_ISREG(st0.st_mode)
+                        or st0.st_uid != os.getuid()
+                        or stat.S_IMODE(st0.st_mode) != 0o600
+                        or st0.st_nlink != 1
+                        or st0.st_size > _MAX_SELECTION_CAPTURE_TEXT * 4 + 4096):
+                    continue
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    st = os.fstat(fd)
+                    if (not stat.S_ISREG(st.st_mode)
+                            or st.st_uid != os.getuid()
+                            or stat.S_IMODE(st.st_mode) != 0o600
+                            or st.st_nlink != 1):
+                        continue
+                    raw = os.read(fd, _MAX_SELECTION_CAPTURE_TEXT * 4 + 4097)
+                finally:
+                    os.close(fd)
+                data = json.loads(raw.decode("utf-8", "replace"))
+                if isinstance(data, dict) and _clean_request_id(data.get("request_id")) == key:
+                    path.unlink(missing_ok=True)
+                    removed += 1
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        pass
+    return removed
+
+
 def _prune_selection_captures() -> None:
     """Drop ledger files past the TTL and cap the live count.
 
@@ -3263,17 +3384,27 @@ def _prune_selection_captures() -> None:
                     f.unlink(missing_ok=True)
                 except OSError:
                     pass
+        # Revocation markers only need to outlive the capture they revoke.
+        for marker in root.glob("*.revoked"):
+            try:
+                if now - marker.stat().st_mtime > _SELECTION_REVOCATION_TTL_S:
+                    marker.unlink(missing_ok=True)
+            except OSError:
+                continue
     except OSError:
         pass
 
 
-def _store_selection_capture(cid: str, text: str) -> bool:
+def _store_selection_capture(cid: str, text: str,
+                             request_id: Optional[str] = None) -> bool:
     """Persist one capture for the cross-process submit to consume.
 
     Per the capture-store spec: dir 0700 user-owned, file created
-    O_CREAT|O_EXCL|O_NOFOLLOW at 0600 holding {id, sha256(text), text, created},
-    fsync'd before the name is returned. Never through an existing path, never
-    a reused id. Returns False when the capture could not be stored.
+    O_CREAT|O_EXCL|O_NOFOLLOW at 0600 holding {id, sha256(text), text, request,
+    created}, fsync'd before the name is returned. Never through an existing
+    path, never a reused id. The include's request id is stored with it so a
+    close can revoke exactly that capture. Returns False when the capture could
+    not be stored.
 
     A False return is NOT silent: a one-line stderr note says the capture could
     not be persisted (and which location was attempted) — otherwise the include
@@ -3282,6 +3413,12 @@ def _store_selection_capture(cid: str, text: str) -> bool:
     storage failure. That debugging session is what the stderr line prevents.
     """
     _prune_selection_captures()
+    request_key = _clean_request_id(request_id)
+    # The panel was closed/dismissed before this include finished: do not
+    # persist a capture nobody consented to any more. Silent by design — this
+    # is an expected cancellation, not a storage failure.
+    if request_key and _is_selection_request_revoked(request_key):
+        return False
     path = _capture_file_path(cid)
     try:
         root = path.parent
@@ -3295,6 +3432,7 @@ def _store_selection_capture(cid: str, text: str) -> bool:
             "capture_id": cid,
             "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
             "text": text,
+            "request_id": request_key,
             "created": time.time(),
         })
         # O_EXCL: the id is single-use by construction — an existing file means
@@ -3386,6 +3524,11 @@ def _pop_selection_capture(cid: str) -> Optional[Dict[str, Any]]:
         return None
     if not isinstance(cap, dict):
         return None
+    # A closed include revokes the request itself. The file is unlinked above,
+    # but a reply/process that finished after the discard scan could have
+    # written it again; the revocation marker makes that late file unusable.
+    if _is_selection_request_revoked(cap.get("request_id")):
+        return None
     # The stored id must equal the requested id and the text must match the
     # stored hash: this is what BINDS the id to the text, not just labels it.
     if (cap.get("capture_id") != cid
@@ -3400,7 +3543,8 @@ def _capture_text_within_cap(text: str) -> bool:
 
 
 def get_targeted_situation_context(capture_selection: bool = True,
-                                   capture_id: Optional[str] = None) -> Dict[str, Any]:
+                                   capture_id: Optional[str] = None,
+                                   request_id: Optional[str] = None) -> Dict[str, Any]:
     """Derives visible tools & environment on the active workspace in <10ms without taking a screenshot.
 
     This is the ONLY place the primary selection is read, and it runs when the
@@ -3555,7 +3699,7 @@ def get_targeted_situation_context(capture_selection: bool = True,
         # gone by then. A capture past the text cap is refused whole at submit
         # (never truncated), so a truncated store write is impossible here too.
         if _capture_text_within_cap(selection):
-            _store_selection_capture(cid, selection)
+            _store_selection_capture(cid, selection, request_id=request_id)
     return out
 
 
@@ -3567,7 +3711,7 @@ def _situation_context_payload(request_id: Optional[str] = None) -> Dict[str, An
     late reply for an earlier include instead of adopting it as the current one.
     """
     try:
-        out = get_targeted_situation_context()
+        out = get_targeted_situation_context(request_id=request_id)
     except Exception:
         out = {"ok": False, "error": "Desktop Context capture failed."}
     if request_id:
@@ -6893,6 +7037,9 @@ def main():
     sit_p = subparsers.add_parser("situation-context", help="Extract visible workspace tools and desktop situation context")
     sit_p.add_argument("--request-id", dest="request_id", default=None,
                        help="Include-request id the widget minted; echoed in the reply so a late reply cannot be adopted")
+    discard_p = subparsers.add_parser("discard-capture", help="Invalidate the stored Desktop Context capture(s) for a closed/dismissed include request")
+    discard_p.add_argument("--request-id", dest="request_id", required=True,
+                           help="Include-request id whose stored capture must be revoked and removed")
     
     logs_p = subparsers.add_parser("logs", help="Get execution logs, Hermes task trace, and raw agent outputs")
     logs_p.add_argument("--type", dest="type", default="all", choices=["all", "hermes-trace", "hermes-agent", "hermes-errors", "botty"])
@@ -7016,6 +7163,11 @@ def main():
     elif args.command == "situation-context":
         print(json.dumps(_situation_context_payload(getattr(args, "request_id", None)),
                          ensure_ascii=False))
+    elif args.command == "discard-capture":
+        print(json.dumps({
+            "ok": True,
+            "discarded": _discard_selection_captures_for_request(args.request_id),
+        }, ensure_ascii=False))
     elif args.command == "logs":
         l_type = getattr(args, 'type', 'all')
         if l_type == "hermes-trace":

@@ -183,7 +183,41 @@ GUARDS = [
     except Exception as e:
         return {"ok": False, "error": f"Cannot start recording: {e}"}''',
      '''    wav = Path(_voice_wav_file()).absolute()  # GUARD-DELETED''',
-     "test_start_refuses_when_no_private_capture_path_resolves"),]
+     "test_start_refuses_when_no_private_capture_path_resolves"),
+
+    # --- round-three guards (closing the panel invalidates the request) ------
+    ("close revokes the request before deleting its capture",
+     '''    _revoke_selection_request(key)
+    removed = 0''',
+     '''    removed = 0  # GUARD-DELETED (no revocation marker)''',
+     "test_revoked_request_makes_a_late_written_capture_unusable"),
+
+    ("close deletes the stored capture for the request",
+     '''                if isinstance(data, dict) and _clean_request_id(data.get("request_id")) == key:
+                    path.unlink(missing_ok=True)
+                    removed += 1''',
+     '''                if isinstance(data, dict) and _clean_request_id(data.get("request_id")) == key:
+                    pass  # GUARD-DELETED (file kept)''',
+     "test_discard_capture_removes_the_stored_file_for_its_request"),
+
+    ("revoked request refuses a late store",
+     '''    if request_key and _is_selection_request_revoked(request_key):
+        return False''',
+     '''    if False:  # GUARD-DELETED (late store allowed)
+        return False''',
+     "test_revoked_request_cannot_store_a_late_capture"),
+
+    ("revoked request makes a late-written capture unusable",
+     '''    if _is_selection_request_revoked(cap.get("request_id")):
+        return None''',
+     '''    if False:  # GUARD-DELETED (late file consumed)
+        return None''',
+     "test_revoked_request_makes_a_late_written_capture_unusable"),
+
+    ("include stores the request id with its capture",
+     '''            _store_selection_capture(cid, selection, request_id=request_id)''',
+     '''            _store_selection_capture(cid, selection)  # GUARD-DELETED''',
+     "test_include_time_capture_records_the_request_id_for_close"),]
 
 # QML guard name -> (old snippet, replacement, test that MUST fail). The widget
 # guard is executable too: test_panel_capture_close.js lifts the real functions

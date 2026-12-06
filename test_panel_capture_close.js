@@ -13,6 +13,7 @@ const panelPath = process.argv[2]
   ? path.resolve(process.argv[2])
   : path.join(__dirname, 'Panel.qml');
 const src = fs.readFileSync(panelPath, 'utf8');
+const integration = !!process.env.BOTTY_TEST_BACKEND;
 
 // --- source extraction -----------------------------------------------------
 
@@ -101,7 +102,8 @@ function makeWorld() {
     historyFetches: 0,
     scrolls: 0,
     focuses: 0,
-    sendAttempts: 0
+    sendAttempts: 0,
+    discardCommands: []
   };
   const situationProc = { running: false, command: null };
   const captureProc = { running: false, command: null };
@@ -110,6 +112,26 @@ function makeWorld() {
   const promptInput = { text: '', focus: false };
   const Qt = { callLater: function(fn) { fn(); } };
   const focusTimer = { start: function() {}, stop: function() {} };
+  const backendPath = process.env.BOTTY_TEST_BACKEND || '';
+  const discardCaptureProc = {
+    _running: false,
+    command: null,
+    get running() { return this._running; },
+    set running(value) {
+      this._running = value;
+      if (!value || !this.command) return;
+      flags.discardCommands.push(this.command.slice());
+      // Integration mode: run the real backend discard command so the test
+      // covers the stored capture file, not just the widget state.
+      if (backendPath) {
+        const res = require('child_process').spawnSync(this.command[0], this.command.slice(1),
+                                                       { encoding: 'utf8' });
+        if (res.status !== 0) {
+          throw new Error('discard-capture failed: ' + (res.stderr || res.stdout));
+        }
+      }
+    }
+  };
 
   const root = {
     opened: false,
@@ -136,7 +158,7 @@ function makeWorld() {
     maxCollectorChars: 4000000,
     procTimeoutMs: 300000,
     procWatch: [],
-    scriptPath: function() { return '/tmp/botty-test'; },
+    scriptPath: function() { return backendPath || '/tmp/botty-test'; },
     newStdinToken: function() { return 'EOF-test-token'; },
     showToast: function(msg) { flags.toasts.push(msg); },
     fetchHistory: function() { flags.historyFetches++; },
@@ -150,11 +172,24 @@ function makeWorld() {
 
   const api = new Function(
     'root', 'situationProc', 'captureProc', 'askProc', 'refuseProc',
-    'promptInput', 'Qt', 'focusTimer',
+    'discardCaptureProc', 'promptInput', 'Qt', 'focusTimer',
     harnessSource
-  )(root, situationProc, captureProc, askProc, refuseProc, promptInput, Qt, focusTimer);
+  )(root, situationProc, captureProc, askProc, refuseProc, discardCaptureProc,
+    promptInput, Qt, focusTimer);
 
   FUNCTIONS.forEach(function(name) { root[name] = api[name]; });
+  if (process.env.BOTTY_TEST_REQUEST_ID) {
+    // Integration mode pins the first include request so the Python test can
+    // mint the matching stored capture before the harness runs.
+    const fixedRid = process.env.BOTTY_TEST_REQUEST_ID;
+    let fixedUsed = false;
+    root.newCaptureRequestId = function() {
+      if (!fixedUsed) { fixedUsed = true; return fixedRid; }
+      return api.newCaptureRequestId();
+    };
+  } else {
+    root.newCaptureRequestId = api.newCaptureRequestId;
+  }
   const extractedSend = api.sendQuery;
   root.sendQuery = function() {
     flags.sendAttempts++;
@@ -162,7 +197,7 @@ function makeWorld() {
   };
   return { root: root, api: api, flags: flags, situationProc: situationProc,
            captureProc: captureProc, askProc: askProc, refuseProc: refuseProc,
-           promptInput: promptInput };
+           discardCaptureProc: discardCaptureProc, promptInput: promptInput };
 }
 
 // --- checks ----------------------------------------------------------------
@@ -193,6 +228,7 @@ function deliverInclude(world, requestId, text, captureId) {
 // 1. close/dismiss while the include reply is still in flight. The late reply
 //    must not be adopted, must not stage a capture, must not reach ask, and
 //    must not touch the composer or history.
+if (!integration) {
 (function closeDuringFlight() {
   const w = makeWorld();
   openPanel(w);
@@ -233,9 +269,11 @@ function deliverInclude(world, requestId, text, captureId) {
         w.promptInput.text === composerBefore,
         { history: w.root.historyData, composer: w.promptInput.text });
 })();
+}
 
 // 2. reopen after the close: the old reply is still not adoptable, a Send
 //    without a fresh Include refuses, and a fresh Include then works.
+if (!integration) {
 (function reopenThenFreshInclude() {
   const w = makeWorld();
   openPanel(w);
@@ -295,10 +333,87 @@ function deliverInclude(world, requestId, text, captureId) {
         w.root.pendingStdinPayload.indexOf('AFTER-REOPEN-SELECTION') !== -1,
         { command: w.askProc.command, stdin: w.root.pendingStdinPayload });
 })();
+}
 
-// 3. both ways the panel goes away drive the same opened-change transition.
+// 3. the amended class-1 gate, all three steps in ONE scenario:
+//    close with a capture in flight -> deliver the late reply -> reopen and
+//    Send with no fresh Include -> a fresh Include then works.
+(function threeStepGate() {
+  const w = makeWorld();
+  const captureFile = process.env.BOTTY_TEST_CAPTURE_FILE || '';
+  openPanel(w);
+  w.root.fetchSituationContext(false);
+  const rid = w.root.pendingCaptureRequestId;
+  if (captureFile) {
+    check('stored capture exists while the include is in flight', fs.existsSync(captureFile));
+  }
+
+  // Step 1: close. The request identity itself must be invalidated, including
+  // the backend-stored capture for that request.
+  w.root.opened = false;
+  w.api.__onOpenedChanged();
+  check('step 1 close clears the request id, staged capture and chip',
+        w.root.pendingCaptureRequestId === '' && w.root.stagedCaptureRequestId === '' &&
+        w.root.selectionCapture === null && w.root.situationContextEnabled === false,
+        { pending: w.root.pendingCaptureRequestId, staged: w.root.stagedCaptureRequestId,
+          capture: w.root.selectionCapture, chip: w.root.situationContextEnabled });
+  const discard = w.flags.discardCommands[0] || [];
+  check('step 1 close revokes and discards the stored capture for that request',
+        discard.indexOf('discard-capture') !== -1 && discard.indexOf(rid) !== -1,
+        { command: discard, rid: rid });
+  if (captureFile) {
+    check('step 1 close removes the stored capture file', !fs.existsSync(captureFile),
+          { file: captureFile });
+  }
+
+  // Step 2: the reply for the invalidated request arrives late. It is discarded
+  // without being read into the composer and nothing is sent.
+  const sendsBefore = w.flags.sendAttempts;
+  const historyBefore = JSON.stringify(w.root.historyData);
+  const composerBefore = w.promptInput.text;
+  deliverInclude(w, rid, 'THREE-STEP-LATE-SECRET', 'three-step-late-capture');
+  check('step 2 late reply stages nothing, sends nothing, touches no composer/history',
+        w.root.selectionCapture === null && w.root.stagedCaptureRequestId === '' &&
+        w.root.situationData === null && w.flags.sendAttempts === sendsBefore &&
+        w.askProc.command === null && w.askProc.running === false &&
+        JSON.stringify(w.root.historyData) === historyBefore &&
+        w.promptInput.text === composerBefore,
+        { capture: w.root.selectionCapture, sends: w.flags.sendAttempts,
+          command: w.askProc.command, composer: w.promptInput.text });
+
+  // Step 3: reopen and try to Send with no fresh Include. Still nothing sent;
+  // the old capture is not resurrected. Only a fresh Include then Send works.
+  openPanel(w);
+  check('step 3 reopen cannot resurrect the invalidated capture',
+        w.root.selectionCapture === null && w.root.stagedCaptureRequestId === '' &&
+        w.root.situationContextEnabled === false,
+        { capture: w.root.selectionCapture, staged: w.root.stagedCaptureRequestId });
+  const sendsBeforeRefusal = w.flags.sendAttempts;
+  w.root.sendQuery('hello', '', false, true);
+  check('step 3 Send without a fresh Include still refuses',
+        w.flags.sendAttempts === sendsBeforeRefusal + 1 &&
+        w.askProc.command === null && w.askProc.running === false,
+        { command: w.askProc.command, running: w.askProc.running });
+
+  w.root.fetchSituationContext(false);
+  const freshRid = w.root.pendingCaptureRequestId;
+  deliverInclude(w, freshRid, 'THREE-STEP-FRESH-SELECTION', 'three-step-fresh-capture');
+  const snapshot = w.root.resolveSubmittedSnapshot(true);
+  check('step 3 a fresh Include then stages and sends its own capture',
+        freshRid !== rid && snapshot !== null &&
+        JSON.parse(snapshot).text === 'THREE-STEP-FRESH-SELECTION',
+        { old: rid, fresh: freshRid, snapshot: snapshot });
+  w.root.sendQuery('hello', '', false, true);
+  check('step 3 the fresh Send carries the fresh capture',
+        w.askProc.running === true &&
+        w.root.pendingStdinPayload.indexOf('THREE-STEP-FRESH-SELECTION') !== -1,
+        { command: w.askProc.command });
+})();
+
+// 4. both ways the panel goes away drive the same opened-change transition.
 //    The close button/IPC call root.close(); outside-click and Escape dismiss
 //    by clearing panelController.open. Both set `opened` false.
+if (!integration) {
 (function closeAndDismissalBothEndConsent() {
   ['close', 'dismiss'].forEach(function(kind) {
     const w = makeWorld();
@@ -315,6 +430,7 @@ function deliverInclude(world, requestId, text, captureId) {
           { pending: w.root.pendingCaptureRequestId, capture: w.root.selectionCapture });
   });
 })();
+}
 
 console.log('\n' + (failures === 0 ? 'capture close: ok' : 'capture close: ' + failures + ' failure(s)'));
 process.exit(failures === 0 ? 0 : 1);

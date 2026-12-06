@@ -480,9 +480,23 @@ Panel {
     // staged capture, the Include chip and the chip's payload are cleared with
     // it: nothing is left for a Send, and a reopened panel needs a fresh
     // Include before it can send Desktop Context (HANCORE round 3, class 1).
+    var rid = String(root.pendingCaptureRequestId || root.stagedCaptureRequestId
+                     || root.pendingIpcRequestId || "")
+    // Stop an include still running: its file must not be minted after the
+    // discard below. Any file it already wrote is revoked and removed.
+    if (situationProc.running) situationProc.running = false
     root.cancelPendingCaptureRequest()
     root.situationContextEnabled = false
     root.situationData = null
+    if (rid.length > 0) {
+      // The request identity is invalidated on the backend too: the stored
+      // capture for this include is revoked and deleted, so the file is gone
+      // or unusable even if the reply lands after this close.
+      discardCaptureProc.command = ["python3", root.scriptPath(), "discard-capture",
+                                    "--request-id", rid]
+      discardCaptureProc.running = false
+      discardCaptureProc.running = true
+    }
   }
 
   function fetchSituationContext(isIpc) {
@@ -1238,6 +1252,19 @@ Panel {
           root.pendingIpcRequestId = ""
         }
       }
+    }
+  }
+
+  Process {
+    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
+    id: discardCaptureProc
+    command: ["python3", root.scriptPath(), "discard-capture"]
+    stdout: StdioCollector {
+      waitForEnd: false
+      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(discardCaptureProc) }
+      // The answer is only a count; the durable effect is the file removal and
+      // the revocation marker on the backend. Nothing to mirror into the UI.
+      onStreamFinished: {}
     }
   }
 

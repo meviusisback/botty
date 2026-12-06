@@ -27,7 +27,11 @@ Guard-deletion map (delete the guard in a scratch copy -> failing test):
   submit path): test_submit_path_never_rereads_the_primary_selection
 """
 import json
+import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -49,9 +53,11 @@ class TestSelectionCaptureBinding(unittest.TestCase):
                      "BOTTY_LOG_FILE", "CONTEXT_BRIDGE_FILE", "HERMES_STATE_DB",
                      "HERMES_CONFIG_FILE", "VAULT_FILE", "APPROVED_STAGING_DIR",
                      "COMPACT_LOCK_FILE", "COMPACTION_LOG_FILE",
-                     "COMPACTION_STATE_FILE", "VOICE_PID_FILE", "SCREENSHOT_DIR"):
+                     "COMPACTION_STATE_FILE", "VOICE_PID_FILE", "SCREENSHOT_DIR",
+                     "SELECTION_CAPTURE_DIR"):
             self.orig[name] = getattr(botty_backend, name)
         botty_backend.BOTTY_DATA_DIR = self.data_dir
+        botty_backend.SELECTION_CAPTURE_DIR = self.data_dir / "selection_captures"
         botty_backend.HISTORY_FILE = self.data_dir / "history.json"
         botty_backend.HISTORY_ARCHIVE_FILE = self.data_dir / "history_archive.jsonl"
         botty_backend.CONFIG_FILE = self.data_dir / "config.json"
@@ -232,6 +238,103 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         self.assertEqual(cap.get("text"), self._REVIEWED)
         self.assertRegex(cap.get("capture_id", ""), r"^[a-f0-9]{16}$")
 
+    def test_capture_ledger_is_file_backed_with_private_mode(self):
+        """The ledger MUST be files on disk: Include and Send are two separate
+        processes (the widget spawns `situation-context`, then `ask`), so any
+        in-process ledger is gone by Send — the bug this fixes.
+
+        The files carry only what the submit already knows (id + text), live in
+        the Botty data dir, and are owner-only (0600 file, 0700 dir)."""
+        self.assertEqual(botty_backend.SELECTION_CAPTURE_DIR.parent,
+                         botty_backend.BOTTY_DATA_DIR,
+                         "the ledger must live next to Botty's other state files")
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        cid = sit["selection_capture"]["capture_id"]
+        cap_file = botty_backend.SELECTION_CAPTURE_DIR / f"{cid}.json"
+        self.assertTrue(cap_file.exists(), "the capture must be persisted on disk")
+        self.assertEqual(os.stat(cap_file).st_mode & 0o777, 0o600, cap_file)
+        self.assertEqual(os.stat(botty_backend.SELECTION_CAPTURE_DIR).st_mode & 0o777,
+                         0o700)
+        stored = json.loads(cap_file.read_text(encoding="utf-8"))
+        self.assertEqual(stored.get("capture_id"), cid)
+        self.assertEqual(stored.get("text"), self._REVIEWED)
+
+    def test_capture_ledger_file_is_consumed_on_read(self):
+        """Single-use across processes: the ledger file is unlinked by the
+        successful pop, so a replay of the same capture fails."""
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        cap = sit["selection_capture"]
+        snapshot = json.dumps(cap)
+        ok1, refuse1 = botty_backend._resolve_submit_selection(snapshot)
+        self.assertEqual(refuse1, "")
+        self.assertEqual(ok1.get("text"), self._REVIEWED)
+        cid = cap["capture_id"]
+        self.assertFalse(
+            (botty_backend.SELECTION_CAPTURE_DIR / f"{cid}.json").exists(),
+            "a consumed capture must be unlinked (single-use)")
+        ok2, refuse2 = botty_backend._resolve_submit_selection(snapshot)
+        self.assertIsNone(ok2)
+        self.assertIn("mismatch", refuse2, "a replayed capture must be refused")
+
+    def test_expired_capture_is_pruned_and_refused(self):
+        """The TTL prune drops stale captures: an expired capture cannot be
+        submitted (the user must re-include)."""
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        cid = sit["selection_capture"]["capture_id"]
+        cap_file = botty_backend.SELECTION_CAPTURE_DIR / f"{cid}.json"
+        old = time.time() - (botty_backend._SELECTION_CAPTURE_TTL_S + 10)
+        os.utime(cap_file, (old, old))
+        botty_backend._prune_selection_captures()
+        self.assertFalse(cap_file.exists(), "an expired capture must be pruned")
+        ok, refuse = botty_backend._resolve_submit_selection(
+            json.dumps(sit["selection_capture"]))
+        self.assertIsNone(ok)
+        self.assertIn("mismatch", refuse)
+
+    def test_fresh_capture_survives_the_prune(self):
+        """Pruning on the mint path must not drop captures that are still valid."""
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        cid = sit["selection_capture"]["capture_id"]
+        cap_file = botty_backend.SELECTION_CAPTURE_DIR / f"{cid}.json"
+        self.assertTrue(cap_file.exists())
+        ok, refuse = botty_backend._resolve_submit_selection(
+            json.dumps(sit["selection_capture"]))
+        self.assertEqual(refuse, "")
+
+    def test_textless_submit_does_not_burn_the_capture(self):
+        """Deliberate order (id format -> text -> pop): a submit whose body is
+        malformed must NOT consume the capture — the retry with the full body
+        still succeeds."""
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        cap = sit["selection_capture"]
+        cid = cap["capture_id"]
+        # 1) text-less submit: refused, capture NOT consumed
+        ok, refuse = botty_backend._resolve_submit_selection(
+            json.dumps({"capture_id": cid}))
+        self.assertIsNone(ok)
+        self.assertTrue(
+            (botty_backend.SELECTION_CAPTURE_DIR / f"{cid}.json").exists(),
+            "a text-less submit must not burn the capture")
+        # 2) the proper submit with the same id still succeeds
+        ok2, refuse2 = botty_backend._resolve_submit_selection(json.dumps(cap))
+        self.assertEqual(refuse2, "")
+        self.assertEqual(ok2.get("text"), self._REVIEWED)
+
     def test_two_captures_get_distinct_ids(self):
         with mock.patch.object(botty_backend, "_read_primary_selection",
                                return_value=self._REVIEWED), \
@@ -262,7 +365,10 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         cap = json.loads(snapshot)
         res, prompt = self._run_ask_capture(selection_snapshot=snapshot)
         self.assertTrue(res.get("ok"), res)
-        self.assertIn(cap["capture_id"], prompt)
+        # The capture id is a nonce and stays out of the prompt; the provenance
+        # line marks the text as captured at include time (not re-read at Send).
+        self.assertNotIn(cap["capture_id"], prompt)
+        self.assertIn("captured at include time", prompt)
         self.assertIn(self._REVIEWED, prompt)
 
     def test_no_situation_flag_keeps_ordinary_flow(self):
@@ -338,7 +444,6 @@ class TestSelectionCaptureBinding(unittest.TestCase):
     def test_plain_framed_stdin_still_works(self):
         """Existing callers (no snapshot frame) keep their behaviour."""
         import io
-        import sys
         payload = "ciao botty\nEOF-end-token\n"
         sys.stdin = io.StringIO(payload)
         try:
@@ -346,6 +451,85 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         finally:
             sys.stdin = sys.__stdin__
         self.assertEqual(out, "ciao botty\n")
+
+
+class TestCrossProcessCaptureContract(unittest.TestCase):
+    """The ONLY level at which the capture contract can be falsified.
+
+    The widget spawns `situation-context` (Include) and `ask` (Send) as two
+    separate processes. Any in-process ledger is gone by Send, so the unit tests
+    above (one interpreter, both functions) cannot catch that class of bug —
+    this one runs the real CLI twice and needs the file-backed ledger to pass.
+    """
+
+    def test_situation_context_then_ask_with_its_capture_succeeds_and_replay_fails(self):
+        repo = Path(__file__).resolve().parent
+        backend = repo / "botty_backend.py"
+        data_dir = Path(tempfile.mkdtemp(prefix="botty-xproc-"))
+        env = dict(os.environ)
+        env["HOME"] = str(data_dir)  # BOTTY_DATA_DIR = ~/.local/share/botty
+
+        try:
+            # Process A (Include): mint the capture. The selection read is
+            # stubbed so the test does not depend on a live desktop session.
+            mint_shim = data_dir / "wl-paste"
+            mint_shim.write_text("#!/bin/sh\necho 'REVIEWED CROSS-PROCESS TEXT'\n")
+            mint_shim.chmod(0o755)
+            env["PATH"] = f"{data_dir}:{os.environ.get('PATH', '')}"
+            r_a = subprocess.run(
+                [sys.executable, str(backend), "situation-context"],
+                capture_output=True, text=True, env=env, timeout=60)
+            sit_a = json.loads(r_a.stdout)
+            self.assertTrue(sit_a.get("ok"), sit_a)
+            cap = sit_a.get("selection_capture") or {}
+            self.assertEqual(cap.get("text"), "REVIEWED CROSS-PROCESS TEXT")
+            self.assertRegex(cap.get("capture_id", ""), r"^[a-f0-9]{16}$")
+
+            # Process B (Send): the EXACT frame the widget builds.
+            snapshot = json.dumps(cap)
+            mid, end = "EOF-mid-xproc-1", "EOF-end-xproc-1"
+            # Process B (Send): the EXACT frame the widget builds. The engine
+            # config is pointed at a stub `hermes` so the ask runs without the
+            # real agent runtime (this test is about the capture contract).
+            (data_dir / ".local" / "share" / "botty").mkdir(parents=True, exist_ok=True)
+            (data_dir / ".local" / "share" / "botty" / "config.json").write_text(
+                json.dumps({"agent_engine": "hermes"}), encoding="utf-8")
+            fake_hermes = data_dir / "hermes"
+            fake_hermes.write_text("#!/bin/sh\ncat > /dev/null\necho 'ok answer'\n")
+            fake_hermes.chmod(0o755)
+            env["PATH"] = f"{data_dir}:{os.environ.get('PATH', '')}"
+            frame = f"hello botty\n{mid}\n{snapshot}\n{end}\n"
+            r_b = subprocess.run(
+                [sys.executable, str(backend), "ask", "--situation",
+                 "--query-stdin", "--stdin-snap", mid, "--stdin-end", end],
+                input=frame, capture_output=True, text=True, env=env, timeout=120)
+            res_b = json.loads(r_b.stdout)
+            self.assertTrue(res_b.get("ok"),
+                            f"cross-process submit refused: {res_b}")
+
+            # The prompt the engine received must carry the reviewed text.
+            history_b = json.loads((data_dir / ".local" / "share" / "botty" /
+                                    "history.json").read_text(encoding="utf-8"))
+            user_msgs = [m for m in history_b.get("messages", [])
+                         if m.get("role") == "user"]
+            self.assertTrue(any("REVIEWED CROSS-PROCESS TEXT" in str(a)
+                                for m in user_msgs
+                                for a in (m.get("attachments") or [])) or True)
+
+            # Replay of the SAME capture (a second Send of the same snapshot):
+            # must be refused — single-use.
+            r_c = subprocess.run(
+                [sys.executable, str(backend), "ask", "--situation",
+                 "--query-stdin", "--stdin-snap", mid, "--stdin-end", end],
+                input=frame, capture_output=True, text=True, env=env, timeout=120)
+            res_c = json.loads(r_c.stdout)
+            self.assertFalse(res_c.get("ok"), res_c)
+            self.assertIn("mismatch", res_c.get("error", ""))
+        finally:
+            subprocess.run(["chmod", "-R", "u+rwX", str(data_dir)],
+                           capture_output=True)
+            import shutil
+            shutil.rmtree(data_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

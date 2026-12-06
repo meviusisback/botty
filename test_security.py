@@ -55,6 +55,7 @@ for _name, _rel in (
     ("HERMES_BOTTY_STATE_DB", "hermes_profile/state.db"),
     ("OMP_CONFIG_FILE", "omp_config.yml"),
     ("OMP_MODELS_DB", "omp_models.db"),
+    ("SELECTION_CAPTURE_DIR", "selection_captures"),
 ):
     if not hasattr(botty_backend, _name):
         continue
@@ -79,9 +80,10 @@ class TestSecurityHardening(unittest.TestCase):
                      "PROPOSALS_FILE", "BOTTY_LOG_FILE", "CONTEXT_BRIDGE_FILE",
                      "VAULT_FILE", "APPROVED_STAGING_DIR",
                      "COMPACT_LOCK_FILE", "COMPACTION_LOG_FILE", "COMPACTION_STATE_FILE",
-                     "VOICE_PID_FILE", "SCREENSHOT_DIR"):
+                     "VOICE_PID_FILE", "SCREENSHOT_DIR", "SELECTION_CAPTURE_DIR"):
             self.orig[name] = getattr(botty_backend, name)
         botty_backend.BOTTY_DATA_DIR = self.data_dir
+        botty_backend.SELECTION_CAPTURE_DIR = self.data_dir / "selection_captures"
         botty_backend.HISTORY_FILE = self.data_dir / "history.json"
         botty_backend.HISTORY_ARCHIVE_FILE = self.data_dir / "history_archive.jsonl"
         botty_backend.CONFIG_FILE = self.data_dir / "config.json"
@@ -1715,7 +1717,7 @@ class TestNoLiveDataAccess(unittest.TestCase):
                      "COMPACTION_LOG_FILE", "COMPACTION_STATE_FILE", "VOICE_PID_FILE",
                      "SCREENSHOT_DIR", "HERMES_CONFIG_FILE",
                      "HERMES_BOTTY_DIR", "HERMES_BOTTY_STATE_DB",
-                     "OMP_CONFIG_FILE", "OMP_MODELS_DB"):
+                     "OMP_CONFIG_FILE", "OMP_MODELS_DB", "SELECTION_CAPTURE_DIR"):
             value = getattr(botty_backend, name, None)
             if value is None:
                 continue

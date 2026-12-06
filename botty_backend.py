@@ -398,6 +398,17 @@ APPROVED_STAGING_DIR = BOTTY_DATA_DIR / "approved_proposals"
 APPROVED_STAGING_DIR.mkdir(parents=True, exist_ok=True)
 os.chmod(APPROVED_STAGING_DIR, 0o700)
 
+# Selection-capture ledger: ONE 0600 file per capture id under this directory.
+# The ledger MUST live here — in a file, not in module state — because Include
+# and Send are two separate processes (`situation-context` and `ask` are spawned
+# independently by the widget), so any in-process dict is gone before the
+# submit path can consume it. Files are single-use (unlinked on the successful
+# pop) and expire after _SELECTION_CAPTURE_TTL_S.
+SELECTION_CAPTURE_DIR = BOTTY_DATA_DIR / "selection_captures"
+SELECTION_CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+os.chmod(SELECTION_CAPTURE_DIR, 0o700)
+_SELECTION_CAPTURE_TTL_S = 120  # review now, send now: a stale capture expires
+
 DEFAULT_AUTO_COMPACT_THRESHOLD = 14
 DEFAULT_COMPACT_PRESERVE_TAIL = 4
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 600
@@ -3005,7 +3016,10 @@ def _resolve_submit_selection(
     # The id travels with the composer state; the widget re-sends the SAME id it
     # staged. Any other id means the payload is not the capture the user saw
     # (an earlier one, or one minted by nobody) — refuse, never substitute.
-    staged = _staged_selection_captures.pop(cid, None)
+    # Order is deliberate: id FORMAT -> text -> ledger pop. The pop is the
+    # consume, so it runs LAST: a text-less submit must not burn the capture,
+    # and a malformed body must leave the file in place for the retry.
+    staged = _pop_selection_capture(cid)
     if staged is None or staged.get("text") != text:
         return None, ("Desktop Context refused: the submitted selection does not "
                       "match the capture the user reviewed (capture id mismatch). "
@@ -3023,15 +3037,97 @@ def _mint_selection_capture_id() -> str:
     return secrets.token_hex(8)
 
 
-# Captures minted by situation-context on THIS backend, waiting to be consumed
-# by their submit. A capture id is spendable exactly once (one capture, one
-# submission): a replayed or forged id finds nothing here and is refused.
-_staged_selection_captures: Dict[str, Dict[str, Any]] = {}
-
-
 # A submitted selection snapshot must name a capture id this backend minted
 # (see _mint_selection_capture_id): 16 random bytes, hex.
 _SELECTION_CAPTURE_ID_RE = re.compile(r"^[a-f0-9]{16}$")
+
+
+def _prune_selection_captures() -> None:
+    """Drop ledger files past the TTL, on both ledger paths (mint and consume).
+
+    A capture is a review-now-send-now contract: one short TTL bounds both the
+    replay window and the disk usage. Failures are silent — pruning must never
+    break a capture or a submit.
+    """
+    try:
+        now = time.time()
+        SELECTION_CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+        for f in SELECTION_CAPTURE_DIR.glob("*.json"):
+            try:
+                if now - f.stat().st_mtime > _SELECTION_CAPTURE_TTL_S:
+                    f.unlink()
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def _store_selection_capture(cid: str, text: str) -> None:
+    """Persist one capture for the cross-process submit to consume.
+
+    One 0600 JSON file per id, in SELECTION_CAPTURE_DIR: the widget spawns
+    `situation-context` and `ask` as separate processes, so a module-level dict
+    would be gone by Send (the bug the file-backed ledger fixes). The id in the
+    file must match the file name — the consumer re-checks it.
+    """
+    try:
+        SELECTION_CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(SELECTION_CAPTURE_DIR, 0o700)
+    except OSError:
+        pass
+    _prune_selection_captures()
+    try:
+        payload = json.dumps({
+            "capture_id": cid,
+            "text": text,
+            "minted_at": time.time(),
+        })
+        fd, tmp_name = tempfile.mkstemp(dir=str(SELECTION_CAPTURE_DIR),
+                                        prefix=f"{cid}.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.chmod(tmp_path, 0o600)
+        tmp_path.replace(SELECTION_CAPTURE_DIR / f"{cid}.json")
+    except OSError:
+        # The capture lives only if the file does: a failed write must not leave
+        # a half-tracked id the submit would then refuse (the text can simply be
+        # re-included). Silent because the include flow already succeeded.
+        pass
+
+
+def _pop_selection_capture(cid: str) -> Optional[Dict[str, Any]]:
+    """Consume a capture exactly once: read it, unlink it, return it.
+
+    Returns None when the id is unknown, expired, or already consumed. The
+    unlink happens only after the content validated: a replay finds nothing
+    (the file is gone after the first consume), and a capture that was never
+    consumed simply expires via the TTL prune.
+    """
+    path = SELECTION_CAPTURE_DIR / f"{cid}.json"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        cap = json.loads(raw)
+    except Exception:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return None
+    if not isinstance(cap, dict) or cap.get("capture_id") != cid:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return None
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    return cap
 
 
 def get_targeted_situation_context(capture_selection: bool = True,
@@ -3180,9 +3276,10 @@ def get_targeted_situation_context(capture_selection: bool = True,
             "capture_id": cid,
             "text": selection,
         }
-        # Register the capture so the id the widget carries back is one THIS
-        # backend minted for exactly this text (mismatch/replay refusal).
-        _staged_selection_captures[cid] = {"capture_id": cid, "text": selection}
+        # File-backed ledger: the widget's Send is a DIFFERENT process, so the
+        # capture must live on disk (0600, TTL-pruned, single-use) for the
+        # submit path to consume. A module-level dict is gone by then.
+        _store_selection_capture(cid, selection)
     return out
 
 # Untrusted-data fence text, shared by every prompt builder that interpolates
@@ -3277,11 +3374,12 @@ def format_situation_prompt(ctx: Dict[str, Any]) -> str:
 
     selection = _untrusted_inline(ctx.get("selection", ""), 1000)
     if selection:
-        # The capture id names the read the user reviewed: it travels with the
-        # text so the submitted payload is provably the reviewed capture.
-        cid = _untrusted_inline(ctx.get("selection_capture_id", ""), 40)
-        stamp = f" (selection capture {cid})" if cid else ""
-        lines.append(f"- Active Mouse Highlighted Text{stamp}: \"{selection}\"")
+        # No capture id here: it is a nonce that means nothing to the model, and
+        # once echoed into a prompt it would be a value the model could replay.
+        # The provenance line says what matters — the text was captured when the
+        # user chose to include it, not read again at Send.
+        lines.append("- Active Mouse Highlighted Text (captured at include time): "
+                     f"\"{selection}\"")
         
     lines.append("[END CONTEXT]")
     return "\n".join(lines)
@@ -6437,7 +6535,7 @@ def main():
     ask_p.add_argument("--image", dest="image", default=None, help="Path to image/media file")
     ask_p.add_argument("--file", dest="file", default=None, help="Path to any file/code/document")
     ask_p.add_argument("--screen", dest="screen", action="store_true", help="Capture and include screen screenshot context")
-    ask_p.add_argument("--situation", dest="situation", action="store_true", help="Include targeted desktop & tool situation context")
+    ask_p.add_argument("--situation", dest="situation", action="store_true", help="Include the Desktop Context the widget staged at include time (widget callers only: the highlighted text must have been captured via `situation-context`, and its snapshot must ride the stdin frame; a bare CLI `ask --situation` without that snapshot is refused — the selection is never re-read at Send)")
     ask_p.add_argument("--model", dest="model", default=None, help="Model override")
     ask_p.add_argument("--provider", dest="provider", default=None, help="Provider override")
     ask_p.add_argument("--bypass-sandbox", dest="bypass_sandbox", action="store_true", help="Bypass write sandboxing for this request")

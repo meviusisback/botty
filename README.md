@@ -75,6 +75,8 @@ o.bind("SUPER + A", "Toggle Botty", "omarchy-shell -q meviusisback.botty toggle"
 o.bind("SUPER + SHIFT + A", "Botty with window context", "omarchy-shell -q meviusisback.botty situationContext")
 ```
 
+**Desktop Context (`--situation`) is a widget-only flow.** The highlighted text is read once, when the user chooses to include it, and bound to a capture id; Send submits that captured value, never a fresh read. A bare `ask --situation` from a script (no staged snapshot on stdin) is therefore refused with a visible message — the backend will not silently read whatever happens to be highlighted at Send time. Scripts that want the situation envelope without a selection can call `situation-context` directly.
+
 Floating file dialogs (add to `~/.config/hypr/hyprland.lua`):
 
 ```lua

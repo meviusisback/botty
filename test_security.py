@@ -691,14 +691,14 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertTrue(d.name.startswith("botty-dictation-"), d)
 
     def test_dictation_fallback_cleans_up_after_transcription(self):
-        """The transient promise: dictate_stop deletes the wav once read (only
-        a failed transcription keeps it, for a retry)."""
+        """The transient promise: dictate_stop deletes the recorded wav once read
+        (the recording is never kept, even when transcription fails)."""
         wav = self.data_dir / "fake" / "dictation.wav"
         wav.parent.mkdir(parents=True, exist_ok=True)
         wav.write_bytes(b"RIFF" + b"\0" * 2000)
         os.chmod(wav.parent, 0o700)
         botty_backend.VOICE_PID_FILE.write_text("1", encoding="utf-8")
-        with mock.patch.object(botty_backend, "_voice_wav_file", return_value=wav), \
+        with mock.patch.object(botty_backend, "_load_recorded_voice_path", return_value=wav), \
              mock.patch.object(botty_backend, "_pid_is_ffmpeg", return_value=False), \
              mock.patch.object(botty_backend.subprocess, "run",
                                side_effect=lambda *a, **k: mock.Mock(stdout="hello", stderr="")):
@@ -917,7 +917,9 @@ class TestSecurityHardening(unittest.TestCase):
             def fake_run(cmd, **kw):
                 return mock.Mock(returncode=0, stdout="hello from the mic\n", stderr="")
 
-            with mock.patch("botty_backend.subprocess.run", side_effect=fake_run), \
+            with mock.patch.object(botty_backend, "_load_recorded_voice_path",
+                                   return_value=wav), \
+                 mock.patch("botty_backend.subprocess.run", side_effect=fake_run), \
                  mock.patch("botty_backend.os.kill") as kill:
                 res = botty_backend.dictate_stop()
 

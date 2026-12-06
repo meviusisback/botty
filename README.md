@@ -147,7 +147,7 @@ Agent request timeout lives in `~/.local/share/botty/config.json` as `request_ti
 The backend tests are the `test_*.py` files **at the repository root** (there is no `tests/` directory). From the repo root:
 
 ```bash
-python -m unittest discover -p 'test_*.py'   # every backend suite (security, compaction, preamble, clear-chat, cleanup, resource bounds, engine discovery, selection capture)
+python -m unittest discover -p 'test_*.py'   # every backend suite (security, compaction, preamble, clear-chat, cleanup, resource bounds, engine discovery, selection capture, dictation recording)
 node test_model_sanitize.js   # Model.js sanitizer, pure JS, no Qt needed
 python3 tools/guard_sweep.py  # executable guard-deletion sweep for the capture binding (exit 0 = every guard deletion fails its named test)
 ./redeploy-botty.sh           # copy Panel.qml + botty_backend.py to the installed plugin and restart the shell

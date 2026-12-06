@@ -41,6 +41,8 @@ is a summary; the harness is the gate. Guards covered:
 - TTL prune (expired capture refused): test_expired_capture_is_pruned_and_refused
 - live-capture cap (stuck widget cannot fill the dir):
   test_live_capture_count_is_capped
+- include reply echoes the include request id (a late reply cannot be bound):
+  test_situation_context_reply_echoes_the_include_request_id
 """
 import hashlib
 import json
@@ -268,6 +270,26 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         cap = sit.get("selection_capture") or {}
         self.assertEqual(cap.get("text"), self._REVIEWED)
         self.assertRegex(cap.get("capture_id", ""), r"^[0-9a-f]{32}$")
+
+    def test_situation_context_reply_echoes_the_include_request_id(self):
+        """The reply carries the request id the widget minted, so the widget can
+        prove this capture belongs to the include action it is waiting on."""
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend._situation_context_payload("capture-request-A")
+        self.assertTrue(sit.get("ok"), sit)
+        self.assertEqual(sit.get("request_id"), "capture-request-A")
+
+    def test_situation_context_failure_reply_still_echoes_request_id(self):
+        """A failed include is also bound to its request: the widget must be
+        able to tell this failure belongs to the include it is waiting on."""
+        with mock.patch.object(botty_backend, "get_targeted_situation_context",
+                               side_effect=RuntimeError("no desktop")):
+            sit = botty_backend._situation_context_payload("capture-request-B")
+        self.assertFalse(sit.get("ok"), sit)
+        self.assertEqual(sit.get("request_id"), "capture-request-B")
+        self.assertIn("Desktop Context", sit.get("error", ""))
 
     def test_capture_ledger_is_file_backed_with_private_mode(self):
         """The ledger MUST be files on disk: Include and Send are two separate
@@ -847,6 +869,54 @@ class TestQMLSubmitPathWiring(unittest.TestCase):
         self.assertEqual(self.src.count("root.pendingIpcQuery = String(query || \"\")"), 2,
                          "both IPC captureAndAsk verbs must stage the query")
         self.assertIn("if (root.pendingIpcQuery.length > 0) {", self.src)
+
+    # --- round-two finding (a): stale/failed includes must not reach Send ----
+
+    def test_include_reply_is_bound_to_the_request_that_started_it(self):
+        # A request id is minted for every include and passed to the backend...
+        self.assertIn('property string pendingCaptureRequestId: ""', self.src)
+        self.assertIn('var rid = root.newCaptureRequestId()', self.src)
+        self.assertIn('"--request-id", rid', self.src)
+        # ...and a reply is adopted only when it echoes the pending id.
+        self.assertIn("function captureReplyMatches(data)", self.src)
+        self.assertIn('String(data.request_id || "") === String(root.pendingCaptureRequestId)',
+                      self.src)
+
+    def test_a_reply_for_an_earlier_include_is_discarded_before_adoption(self):
+        # Order matters: the mismatch return is BEFORE the only assignment that
+        # can stage a capture. Reply A arriving after include B started cannot
+        # overwrite B's pending composer state.
+        check = self.src.index("if (!root.captureReplyMatches(data)) return")
+        adopt = self.src.index("root.selectionCapture = {", check)
+        self.assertLess(check, adopt,
+                        "a mismatched request id must return before staging its capture")
+
+    def test_new_include_clears_the_earlier_capture_and_ipc_query(self):
+        # Starting include B drops A's staged capture immediately; a manual
+        # include also drops an IPC query whose capture never came back.
+        self.assertIn('root.selectionCapture = null\n'
+                      '    root.stagedCaptureRequestId = ""\n'
+                      '    if (isIpc !== true) {', self.src)
+        self.assertIn('root.pendingIpcQuery = ""\n'
+                      '      root.pendingIpcRequestId = ""', self.src)
+
+    def test_failed_include_clears_the_capture_and_is_visible(self):
+        # Failure is not a silent no-op: it clears the pending capture/IPC query
+        # and persists a refusal the user can see.
+        self.assertIn("Desktop Context not captured: the include request failed.",
+                      self.src)
+        self.assertIn('root.pendingIpcQuery = ""', self.src)
+        self.assertIn('root.pendingIpcRequestId = ""', self.src)
+        self.assertIn('refuseProc.command = ["python3", root.scriptPath(), '
+                      '"local-refusal", "--message", refusal]', self.src)
+
+    def test_send_requires_a_capture_from_an_include_request(self):
+        # resolveSubmittedSnapshot refuses a capture with no request id or one
+        # that is not the staged include request.
+        self.assertIn('String(cap.request_id) !== String(root.stagedCaptureRequestId || "")',
+                      self.src)
+        self.assertIn("request_id: rid", self.src)
+        self.assertIn('root.stagedCaptureRequestId = rid', self.src)
 
 
 if __name__ == "__main__":

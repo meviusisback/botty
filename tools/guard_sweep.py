@@ -24,6 +24,13 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 BACKEND = "botty_backend.py"
 TESTS = "test_selection_capture.py"
+DICTATION_TESTS = "test_dictation_recording.py"
+DICTATION_GUARD_TEST_NAMES = {
+    "test_stop_uses_the_recorded_directory_and_removes_that_file",
+    "test_stop_removes_the_recording_when_transcription_fails",
+    "test_abort_removes_the_recording_without_transcribing",
+    "test_start_refuses_when_no_private_capture_path_resolves",
+}
 
 # guard name -> (old snippet, replacement, test that MUST fail)
 GUARDS = [
@@ -125,16 +132,65 @@ GUARDS = [
     ("live-capture cap (stuck widget can fill the ledger dir)",
      '''        if len(files) > _MAX_LIVE_SELECTION_CAPTURES:''',
      '''        if False:  # GUARD-DELETED''',
-     "test_live_capture_count_is_capped"),]
+     "test_live_capture_count_is_capped"),
+
+    # --- round-two guards (request binding and recorded dictation path) ------
+    ("include reply request id echo (late reply cannot be matched)",
+     '''    if request_id:
+        out["request_id"] = str(request_id)''',
+     '''    if False:  # GUARD-DELETED
+        out["request_id"] = str(request_id)''',
+     "test_situation_context_reply_echoes_the_include_request_id"),
+
+    ("recorded dictation path stored at start (stop re-resolves fallback)",
+     '''        _store_recorded_voice_path(wav)''',
+     '''        pass  # GUARD-DELETED (path not recorded)''',
+     "test_stop_uses_the_recorded_directory_and_removes_that_file"),
+
+    ("stop uses the recorded path (stop re-resolves the fallback)",
+     '''def dictate_stop() -> Dict[str, Any]:
+    had_pid = VOICE_PID_FILE.exists()
+    wav = _load_recorded_voice_path()''',
+     '''def dictate_stop() -> Dict[str, Any]:
+    had_pid = VOICE_PID_FILE.exists()
+    wav = _voice_wav_file()  # GUARD-DELETED''',
+     "test_stop_uses_the_recorded_directory_and_removes_that_file"),
+
+    ("stop removes the recording on every path (failed stop leaves a wav)",
+     '''    finally:
+        # The recording is transient on EVERY stop path: empty, failed or
+        # transcribed. A leftover wav is a bug, not a retry.
+        _unlink_quiet(wav)
+        _cleanup_dictation_dir(wav)''',
+     '''    finally:
+        pass  # GUARD-DELETED (recording left behind)''',
+     "test_stop_removes_the_recording_when_transcription_fails"),
+
+    ("dictation abort deletes the recording",
+     '''    if wav is not None:
+        _unlink_quiet(wav)
+        _cleanup_dictation_dir(wav)
+    return {"ok": True, "cancelled": True}''',
+     '''    return {"ok": True, "cancelled": True}  # GUARD-DELETED''',
+     "test_abort_removes_the_recording_without_transcribing"),
+
+    ("dictation start refuses when no private path resolves",
+     '''    try:
+        wav = Path(_voice_wav_file()).absolute()
+    except Exception as e:
+        return {"ok": False, "error": f"Cannot start recording: {e}"}''',
+     '''    wav = Path(_voice_wav_file()).absolute()  # GUARD-DELETED''',
+     "test_start_refuses_when_no_private_capture_path_resolves"),]
 
 
-def run_test(workdir: Path, test_name: str) -> tuple[bool, str, int, int]:
+def run_test(workdir: Path, test_name: str, test_file: str = TESTS) -> tuple[bool, str, int, int]:
     """Run ONE test in the scratch copy; return (failed, tail, ran, collected)."""
     env = {"PATH": "/usr/bin:/bin", "TMPDIR": "/tmp"}
     env.update({k: v for k, v in __import__("os").environ.items()
                 if k in ("HOME", "LANG", "LC_ALL")})
+    module = Path(test_file).stem
     r = subprocess.run(
-        [sys.executable, "-m", "unittest", f"test_selection_capture.{test_name}"],
+        [sys.executable, "-m", "unittest", f"{module}.{test_name}"],
         capture_output=True, text=True, timeout=300, cwd=workdir, env=env)
     out = r.stdout + r.stderr
     ran = collected = 0
@@ -151,16 +207,17 @@ def main() -> int:
     all_ok = True
     for name, old, new, test_name in GUARDS:
         tmp = Path(tempfile.mkdtemp(prefix="guard-sweep-"))
+        test_file = DICTATION_TESTS if test_name in DICTATION_GUARD_TEST_NAMES else TESTS
         try:
             shutil.copy(REPO / BACKEND, tmp / BACKEND)
-            shutil.copy(REPO / TESTS, tmp / TESTS)
+            shutil.copy(REPO / test_file, tmp / test_file)
             src = (tmp / BACKEND).read_text(encoding="utf-8")
             if old not in src:
                 results.append((name, test_name, False, "GUARD SNIPPET NOT FOUND (drift)", 0, 0))
                 all_ok = False
                 continue
             (tmp / BACKEND).write_text(src.replace(old, new), encoding="utf-8")
-            failed, out, ran, collected = run_test(tmp, test_name)
+            failed, out, ran, collected = run_test(tmp, test_name, test_file)
             ok = failed
             all_ok = all_ok and ok
             # The named test must be the one that ran (not skipped, not zero).

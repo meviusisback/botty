@@ -292,18 +292,18 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         xdg_root = self.data_dir / "xdg-run"
         with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(xdg_root)}):
             self.assertEqual(botty_backend._selection_capture_root(),
-                             xdg_root / "botty-selection-captures")
+                             xdg_root / "meviusisback.botty" / "selection_captures")
             with mock.patch.object(botty_backend, "_read_primary_selection",
                                    return_value=self._REVIEWED), \
                  mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
                 sit = botty_backend.get_targeted_situation_context()
             cid = sit["selection_capture"]["capture_id"]
-            self.assertTrue((xdg_root / "botty-selection-captures" / f"{cid}.json").exists())
+            self.assertTrue((xdg_root / "meviusisback.botty" / "selection_captures" / f"{cid}.json").exists())
             # ...and the submit consumes from the SAME root.
             ok, refuse = botty_backend._resolve_submit_selection(
                 json.dumps(sit["selection_capture"]))
             self.assertEqual(refuse, "")
-            self.assertFalse((xdg_root / "botty-selection-captures" / f"{cid}.json").exists())
+            self.assertFalse((xdg_root / "meviusisback.botty" / "selection_captures" / f"{cid}.json").exists())
 
     def test_ledger_falls_back_to_data_dir_without_xdg(self):
         env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
@@ -515,7 +515,7 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         self.assertEqual(sit.get("capture_store"),
                          str(botty_backend._selection_capture_root()))
         self.assertEqual(sit["capture_store"],
-                         str(Path(os.environ["XDG_RUNTIME_DIR"]) / "botty-selection-captures"),
+                         str(Path(os.environ["XDG_RUNTIME_DIR"]) / "meviusisback.botty" / "selection_captures"),
                          "with XDG_RUNTIME_DIR set, that is the primary location")
 
     def test_textless_submit_does_not_burn_the_capture(self):

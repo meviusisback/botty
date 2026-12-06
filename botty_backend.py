@@ -3067,7 +3067,7 @@ def _selection_capture_root() -> Path:
     """
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     if xdg:
-        return Path(xdg) / "botty-selection-captures"
+        return Path(xdg) / "meviusisback.botty" / "selection_captures"
     return SELECTION_CAPTURE_DIR
 
 

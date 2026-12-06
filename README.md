@@ -77,6 +77,8 @@ o.bind("SUPER + SHIFT + A", "Botty with window context", "omarchy-shell -q meviu
 
 **Desktop Context (`--situation`) is a widget-only flow.** The highlighted text is read once, when the user chooses to include it, and bound to a capture id; Send submits that captured value, never a fresh read. A bare `ask --situation` from a script (no staged snapshot on stdin) is therefore refused with a visible message — the backend will not silently read whatever happens to be highlighted at Send time. Scripts that want the situation envelope without a selection can call `situation-context` directly.
 
+**Trust model of the capture binding.** The capture id attests that this backend minted a capture over that text — nothing more. Any local process that can drive the backend's stdin can mint a capture over whatever is currently highlighted, and any process that can write Botty's data dir can forge a capture file; a peer that can do either can also send a prompt directly, so the binding adds transport integrity, not a new privilege boundary. The ledger lives under `XDG_RUNTIME_DIR` (per-user tmpfs, 0700, cleared at logout); when that is unavailable it falls back to `~/.local/share/botty/selection_captures`, where the captured screen text touches disk briefly — a privacy step down from memory-only that the fallback makes necessary. Capture files are owner-only (0600), single-use (unlinked on the first successful Send), and expire after two minutes.
+
 Floating file dialogs (add to `~/.config/hypr/hyprland.lua`):
 
 ```lua

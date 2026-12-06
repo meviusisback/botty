@@ -15,17 +15,34 @@ The fix binds the submission to the reviewed capture:
    the reviewed one, is REFUSED with a visible message instead of silently
    substituting new text.
 
-Guard-deletion map (delete the guard in a scratch copy -> failing test):
+Guard-deletion map — EXECUTABLE, do not edit prose here: `tools/guard_sweep.py`
+deletes each guard in a scratch copy, runs the NAMED test individually, and
+asserts that test failed (tests-run next to tests-collected). This docstring
+is a summary; the harness is the gate. Guards covered:
 
-- `_resolve_submit_selection` (capture binding + validation):
-  test_selection_change_between_include_and_send_sends_reviewed_text,
-  test_capture_id_mismatch_is_refused,
-  test_malformed_snapshot_is_refused_not_reread
-- no-selection refusal in sendQuery / _resolve_submit_selection:
+- file-backed capture store (store deleted -> capture never on disk):
+  test_situation_context_then_ask_with_its_capture_succeeds_and_replay_fails
+- consume-unlink (single-use; replay refused):
+  test_capture_ledger_file_is_consumed_on_read
+- hash binding (stored text checked against sha256):
+  test_tampered_capture_file_is_refused
+- no-selection refusal (empty snapshot):
   test_no_staged_selection_refuses_and_does_not_reach_the_model
-- re-read guard (get_targeted_situation_context(capture_selection=False) in the
-  submit path): test_submit_path_never_rereads_the_primary_selection
+- mismatch refusal (a REAL minted id carrying different text):
+  test_real_id_with_different_text_is_refused
+- no-reread (submit envelope reads with capture_selection=False):
+  test_submit_path_never_rereads_the_primary_selection
+- pop-last ordering (a text-less submit must not burn the capture):
+  test_textless_submit_does_not_burn_the_capture
+- fstat mode gate (0644 capture file refused):
+  test_world_readable_capture_file_is_refused
+- O_NOFOLLOW + pre-open lstat (symlink/FIFO planted at the name refused):
+  test_symlinked_capture_file_is_refused
+- TTL prune (expired capture refused): test_expired_capture_is_pruned_and_refused
+- live-capture cap (stuck widget cannot fill the dir):
+  test_live_capture_count_is_capped
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -199,17 +216,17 @@ class TestSelectionCaptureBinding(unittest.TestCase):
     # --- (c) capture id mismatch ----------------------------------------------
 
     def test_capture_id_mismatch_is_refused(self):
-        """A payload naming an earlier capture (id does not match the one the
-        backend minted for the snapshot) is refused, not substituted."""
+        """A payload with an id NOBODY minted (forged/unknown) is refused, not
+        substituted. The stronger case — a REAL minted id carrying different
+        text — is test_real_id_with_different_text_is_refused."""
         snapshot = json.dumps({
-            "capture_id": "deadbeefdeadbeef",  # not the id the submit carries
+            "capture_id": "deadbeefdeadbeefdeadbeefdeadbeef",  # forged: not minted
             "text": self._REVIEWED,
         })
         res, prompt = self._run_ask_capture(
             selection_snapshot=snapshot, selection_on_desktop=self._NEW)
         self.assertFalse(res.get("ok"), res)
         self.assertNotIn("Mouse Highlighted Text", prompt)
-        self.assertIn("capture id", self._last_status.get("last_error", ""))
 
     def test_snapshot_without_capture_id_is_refused(self):
         snapshot = json.dumps({"text": self._REVIEWED})
@@ -226,6 +243,9 @@ class TestSelectionCaptureBinding(unittest.TestCase):
 
     # --- capture stamping at include time --------------------------------------
 
+    def _capture_file(self, cid):
+        return botty_backend._capture_file_path(cid)
+
     def test_include_time_capture_stamps_id_and_text(self):
         """situation-context mints a capture id over the text it read NOW."""
         with mock.patch.object(botty_backend, "_read_primary_selection",
@@ -236,31 +256,60 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         self.assertEqual(sit["selection"], self._REVIEWED)
         cap = sit.get("selection_capture") or {}
         self.assertEqual(cap.get("text"), self._REVIEWED)
-        self.assertRegex(cap.get("capture_id", ""), r"^[a-f0-9]{16}$")
+        self.assertRegex(cap.get("capture_id", ""), r"^[0-9a-f]{32}$")
 
     def test_capture_ledger_is_file_backed_with_private_mode(self):
         """The ledger MUST be files on disk: Include and Send are two separate
         processes (the widget spawns `situation-context`, then `ask`), so any
         in-process ledger is gone by Send — the bug this fixes.
 
-        The files carry only what the submit already knows (id + text), live in
-        the Botty data dir, and are owner-only (0600 file, 0700 dir)."""
+        The files carry only what the submit already knows (id + text + hash),
+        live under XDG_RUNTIME_DIR when set (per-user tmpfs, cleared at logout)
+        with BOTTY_DATA_DIR as fallback, and are owner-only (0600 file, 0700
+        dir)."""
         self.assertEqual(botty_backend.SELECTION_CAPTURE_DIR.parent,
                          botty_backend.BOTTY_DATA_DIR,
-                         "the ledger must live next to Botty's other state files")
+                         "the fallback ledger must live next to Botty's other state files")
         with mock.patch.object(botty_backend, "_read_primary_selection",
                                return_value=self._REVIEWED), \
              mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
             sit = botty_backend.get_targeted_situation_context()
         cid = sit["selection_capture"]["capture_id"]
-        cap_file = botty_backend.SELECTION_CAPTURE_DIR / f"{cid}.json"
+        cap_file = self._capture_file(cid)
         self.assertTrue(cap_file.exists(), "the capture must be persisted on disk")
         self.assertEqual(os.stat(cap_file).st_mode & 0o777, 0o600, cap_file)
-        self.assertEqual(os.stat(botty_backend.SELECTION_CAPTURE_DIR).st_mode & 0o777,
-                         0o700)
+        self.assertEqual(os.stat(cap_file.parent).st_mode & 0o777, 0o700)
         stored = json.loads(cap_file.read_text(encoding="utf-8"))
         self.assertEqual(stored.get("capture_id"), cid)
         self.assertEqual(stored.get("text"), self._REVIEWED)
+        self.assertEqual(stored.get("sha256"),
+                         hashlib.sha256(self._REVIEWED.encode("utf-8")).hexdigest(),
+                         "the stored text must be hash-bound")
+
+    def test_ledger_prefers_xdg_runtime_dir(self):
+        """XDG_RUNTIME_DIR (per-user tmpfs, cleared at logout) is the primary
+        ledger home; BOTTY_DATA_DIR is only the fallback."""
+        xdg_root = self.data_dir / "xdg-run"
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(xdg_root)}):
+            self.assertEqual(botty_backend._selection_capture_root(),
+                             xdg_root / "botty-selection-captures")
+            with mock.patch.object(botty_backend, "_read_primary_selection",
+                                   return_value=self._REVIEWED), \
+                 mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+                sit = botty_backend.get_targeted_situation_context()
+            cid = sit["selection_capture"]["capture_id"]
+            self.assertTrue((xdg_root / "botty-selection-captures" / f"{cid}.json").exists())
+            # ...and the submit consumes from the SAME root.
+            ok, refuse = botty_backend._resolve_submit_selection(
+                json.dumps(sit["selection_capture"]))
+            self.assertEqual(refuse, "")
+            self.assertFalse((xdg_root / "botty-selection-captures" / f"{cid}.json").exists())
+
+    def test_ledger_falls_back_to_data_dir_without_xdg(self):
+        env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(botty_backend._selection_capture_root(),
+                             botty_backend.SELECTION_CAPTURE_DIR)
 
     def test_capture_ledger_file_is_consumed_on_read(self):
         """Single-use across processes: the ledger file is unlinked by the
@@ -276,11 +325,25 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         self.assertEqual(ok1.get("text"), self._REVIEWED)
         cid = cap["capture_id"]
         self.assertFalse(
-            (botty_backend.SELECTION_CAPTURE_DIR / f"{cid}.json").exists(),
+            self._capture_file(cid).exists(),
             "a consumed capture must be unlinked (single-use)")
         ok2, refuse2 = botty_backend._resolve_submit_selection(snapshot)
         self.assertIsNone(ok2)
-        self.assertIn("mismatch", refuse2, "a replayed capture must be refused")
+        self.assertIn("already used", refuse2, "a replayed capture must be refused")
+
+    def test_real_id_with_different_text_is_refused(self):
+        """The mismatch case that matters: a REAL minted capture submitted with
+        different text than the one stored under that id (not the forged-id
+        case). The hash binding makes this a refusal."""
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        cap = dict(sit["selection_capture"])
+        cap["text"] = "TAMPERED-TEXT"
+        ok, refuse = botty_backend._resolve_submit_selection(json.dumps(cap))
+        self.assertIsNone(ok)
+        self.assertIn("mismatch", refuse)
 
     def test_expired_capture_is_pruned_and_refused(self):
         """The TTL prune drops stale captures: an expired capture cannot be
@@ -290,7 +353,7 @@ class TestSelectionCaptureBinding(unittest.TestCase):
              mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
             sit = botty_backend.get_targeted_situation_context()
         cid = sit["selection_capture"]["capture_id"]
-        cap_file = botty_backend.SELECTION_CAPTURE_DIR / f"{cid}.json"
+        cap_file = self._capture_file(cid)
         old = time.time() - (botty_backend._SELECTION_CAPTURE_TTL_S + 10)
         os.utime(cap_file, (old, old))
         botty_backend._prune_selection_captures()
@@ -298,7 +361,7 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         ok, refuse = botty_backend._resolve_submit_selection(
             json.dumps(sit["selection_capture"]))
         self.assertIsNone(ok)
-        self.assertIn("mismatch", refuse)
+        self.assertIn("expired", refuse)
 
     def test_fresh_capture_survives_the_prune(self):
         """Pruning on the mint path must not drop captures that are still valid."""
@@ -307,10 +370,97 @@ class TestSelectionCaptureBinding(unittest.TestCase):
              mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
             sit = botty_backend.get_targeted_situation_context()
         cid = sit["selection_capture"]["capture_id"]
-        cap_file = botty_backend.SELECTION_CAPTURE_DIR / f"{cid}.json"
+        cap_file = self._capture_file(cid)
         self.assertTrue(cap_file.exists())
         ok, refuse = botty_backend._resolve_submit_selection(
             json.dumps(sit["selection_capture"]))
+        self.assertEqual(refuse, "")
+
+    def test_tampered_capture_file_is_refused(self):
+        """A capture whose text does not match its stored hash (edited on disk)
+        is refused: the hash is what binds the id to the text."""
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        cid = sit["selection_capture"]["capture_id"]
+        cap_file = self._capture_file(cid)
+        tampered = json.loads(cap_file.read_text(encoding="utf-8"))
+        tampered["text"] = "SWAPPED-ON-DISK"
+        cap_file.write_text(json.dumps(tampered), encoding="utf-8")
+        os.chmod(cap_file, 0o600)
+        ok, refuse = botty_backend._resolve_submit_selection(
+            json.dumps({"capture_id": cid, "text": "SWAPPED-ON-DISK"}))
+        self.assertIsNone(ok)
+
+    def test_world_readable_capture_file_is_refused(self):
+        """A 0644 capture file does not pass the fstat gate (mode, uid, nlink):
+        the capture is treated as not found, never consumed."""
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        cid = sit["selection_capture"]["capture_id"]
+        cap_file = self._capture_file(cid)
+        os.chmod(cap_file, 0o644)
+        ok, refuse = botty_backend._resolve_submit_selection(
+            json.dumps(sit["selection_capture"]))
+        self.assertIsNone(ok)
+        self.assertIn("already used, expired, or not found", refuse)
+
+    def test_symlinked_capture_file_is_refused(self):
+        """A symlink planted at the capture name must not be followed
+        (O_NOFOLLOW): the capture reads as not found."""
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        cid = sit["selection_capture"]["capture_id"]
+        cap_file = self._capture_file(cid)
+        target = cap_file.parent / f"{cid}.target"
+        target.write_text(json.dumps({
+            "capture_id": cid, "text": self._REVIEWED,
+            "sha256": hashlib.sha256(self._REVIEWED.encode()).hexdigest()}),
+            encoding="utf-8")
+        cap_file.unlink()
+        cap_file.symlink_to(target)
+        ok, refuse = botty_backend._resolve_submit_selection(
+            json.dumps(sit["selection_capture"]))
+        self.assertIsNone(ok)
+
+    def test_fifo_capture_file_is_refused(self):
+        """A FIFO planted at the capture name is not a regular file: the fstat
+        gate refuses it (and the read blocks on nothing)."""
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            sit = botty_backend.get_targeted_situation_context()
+        cid = sit["selection_capture"]["capture_id"]
+        cap_file = self._capture_file(cid)
+        cap_file.unlink()
+        os.mkfifo(cap_file)
+        ok, refuse = botty_backend._resolve_submit_selection(
+            json.dumps(sit["selection_capture"]))
+        self.assertIsNone(ok)
+
+    def test_live_capture_count_is_capped(self):
+        """A stuck widget looping Include must not fill the ledger dir: the NEXT
+        mint prunes down to the cap (the just-written file always survives)."""
+        ids = []
+        with mock.patch.object(botty_backend, "_read_primary_selection",
+                               return_value=self._REVIEWED), \
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+            for _ in range(botty_backend._MAX_LIVE_SELECTION_CAPTURES + 3):
+                sit = botty_backend.get_targeted_situation_context()
+                ids.append(sit["selection_capture"]["capture_id"])
+        # The last mint wrote one file; the prune of the NEXT mint would leave
+        # at most the cap. Verify by pruning once more.
+        botty_backend._prune_selection_captures()
+        live = list(botty_backend._selection_capture_root().glob("*.json"))
+        self.assertLessEqual(len(live), botty_backend._MAX_LIVE_SELECTION_CAPTURES)
+        # And the newest id is still consumable.
+        ok, refuse = botty_backend._resolve_submit_selection(json.dumps({
+            "capture_id": ids[-1], "text": self._REVIEWED}))
         self.assertEqual(refuse, "")
 
     def test_textless_submit_does_not_burn_the_capture(self):
@@ -328,7 +478,7 @@ class TestSelectionCaptureBinding(unittest.TestCase):
             json.dumps({"capture_id": cid}))
         self.assertIsNone(ok)
         self.assertTrue(
-            (botty_backend.SELECTION_CAPTURE_DIR / f"{cid}.json").exists(),
+            self._capture_file(cid).exists(),
             "a text-less submit must not burn the capture")
         # 2) the proper submit with the same id still succeeds
         ok2, refuse2 = botty_backend._resolve_submit_selection(json.dumps(cap))
@@ -378,9 +528,10 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         self.assertTrue(res.get("ok"), res)
         self.assertNotIn("Mouse Highlighted Text", prompt)
 
-    def test_situation_flag_without_desktop_envelope_still_refuses_empty_capture(self):
+    def test_situation_flag_without_desktop_envelope_still_carries_reviewed_text(self):
         """situation_context=True with a valid snapshot but a failing envelope:
-        the capture still travels (the envelope failure degrades, not the text)."""
+        the REVIEWED capture still reaches the prompt (the envelope failure
+        degrades, it never mints or drops the reviewed text)."""
         snapshot = self._stage_capture()
 
         def failing_situation(capture_selection=True, capture_id=None):
@@ -402,11 +553,27 @@ class TestSelectionCaptureBinding(unittest.TestCase):
              mock.patch.object(botty_backend, "get_sandbox_mode", return_value=True), \
              mock.patch.object(botty_backend, "send_system_notification", return_value=None), \
              mock.patch.object(botty_backend, "update_encrypted_vault", return_value=True):
-            res = botty_backend.ask("ciao botty", situation_context=True,
-                                    selection_snapshot=snapshot)
+            captured = {}
+
+            def fake_run(cmd, **kwargs):
+                for i, part in enumerate(cmd):
+                    if part == "--query-file":
+                        captured["prompt"] = Path(cmd[i + 1]).read_text(encoding="utf-8")
+                return {"ok": True, "returncode": 0, "stdout": "ok", "stderr": "",
+                        "timed_out": False, "output_truncated": False, "error": None}
+
+            with mock.patch.object(botty_backend, "run_bounded_process",
+                                   side_effect=fake_run):
+                res = botty_backend.ask("ciao botty", situation_context=True,
+                                        selection_snapshot=snapshot)
         # The envelope failed but the guard did not substitute the desktop text:
-        # the ask goes through WITHOUT any selection rather than with a fresh one.
+        # the ask goes through WITH the reviewed capture, never a fresh read.
         self.assertTrue(res.get("ok"), res)
+        prompt = captured.get("prompt", "")
+        self.assertIn(self._REVIEWED, prompt,
+                      "the reviewed capture must reach the ask, not be dropped")
+        self.assertNotIn(self._NEW, prompt,
+                         "the envelope failure must not mint the desktop text")
 
     def test_snapshot_framing_refuses_a_missing_mid_token(self):
         """--query-stdin with a snapshot token in argv but no frame in the
@@ -483,7 +650,7 @@ class TestCrossProcessCaptureContract(unittest.TestCase):
             self.assertTrue(sit_a.get("ok"), sit_a)
             cap = sit_a.get("selection_capture") or {}
             self.assertEqual(cap.get("text"), "REVIEWED CROSS-PROCESS TEXT")
-            self.assertRegex(cap.get("capture_id", ""), r"^[a-f0-9]{16}$")
+            self.assertRegex(cap.get("capture_id", ""), r"^[0-9a-f]{32}$")
 
             # Process B (Send): the EXACT frame the widget builds.
             snapshot = json.dumps(cap)
@@ -524,12 +691,64 @@ class TestCrossProcessCaptureContract(unittest.TestCase):
                 input=frame, capture_output=True, text=True, env=env, timeout=120)
             res_c = json.loads(r_c.stdout)
             self.assertFalse(res_c.get("ok"), res_c)
-            self.assertIn("mismatch", res_c.get("error", ""))
+            self.assertIn("already used", res_c.get("error", ""))
         finally:
             subprocess.run(["chmod", "-R", "u+rwX", str(data_dir)],
                            capture_output=True)
             import shutil
             shutil.rmtree(data_dir, ignore_errors=True)
+
+
+class TestQMLSubmitPathWiring(unittest.TestCase):
+    """The widget half of the contract, as far as statics can reach.
+
+    Panel.qml cannot run headless here, but the failure mode of the FIRST
+    review round — a revert of sendQuery keeping the suite green — is catchable
+    structurally: the staged capture must exist, the send must carry it, the
+    chip-without-capture send must be refused locally (durably), and both IPC
+    verbs must stage before sending. Each assertion names the wiring it pins.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.src = (Path(botty_backend.__file__).resolve().parent / "Panel.qml").read_text(encoding="utf-8")
+
+    def test_selection_capture_is_staged_from_the_situation_collector(self):
+        # Include-time staging: the collector stores {capture_id, text}.
+        self.assertIn("property var selectionCapture: null", self.src)
+        self.assertIn("data.selection_capture.capture_id", self.src)
+        self.assertIn("root.selectionCapture = {", self.src)
+
+    def test_send_carries_the_staged_capture_over_stdin(self):
+        # The submit builds the snapshot from the staged capture...
+        self.assertIn("function resolveSubmittedSnapshot", self.src)
+        self.assertIn("JSON.stringify({ capture_id:", self.src)
+        # ...and ships it behind a mid-token on the SAME stdin frame (never argv).
+        self.assertIn("--stdin-snap", self.src)
+        self.assertIn("stdinPayload += snapToken", self.src)
+
+    def test_send_consumes_the_staged_capture(self):
+        # After a send the capture is spent: a stale one must not ride a later
+        # request.
+        self.assertIn("root.selectionCapture = null", self.src)
+        self.assertGreaterEqual(self.src.count("root.selectionCapture = null"), 9,
+                                "the capture must be dropped on send AND on every chip toggle-off")
+
+    def test_chipless_send_is_refused_locally_and_durably(self):
+        # The composer chip on with no staged capture: refuse BEFORE spawning
+        # the ask, and persist the refusal (toast alone was replaced by the
+        # next status poll — the silent-drop reading).
+        self.assertIn("if (sit && !snapshotPayload) {", self.src)
+        self.assertIn("local-refusal", self.src)
+        self.assertIn("refuseProc", self.src)
+
+    def test_ipc_capture_verbs_stage_a_capture_before_sending(self):
+        # Both IPC handlers (meviusisback.botty and botty targets): captureAndAsk
+        # stages the include-time capture first, then sends with the composer
+        # flag on — it must not send with no capture (that would refuse).
+        self.assertEqual(self.src.count("root.pendingIpcQuery = String(query || \"\")"), 2,
+                         "both IPC captureAndAsk verbs must stage the query")
+        self.assertIn("if (root.pendingIpcQuery.length > 0) {", self.src)
 
 
 if __name__ == "__main__":

@@ -556,8 +556,14 @@ Panel {
     // refusal, not a re-read: the user re-includes the text explicitly.
     var snapshotPayload = root.resolveSubmittedSnapshot(sit)
     if (sit && !snapshotPayload) {
-      root.rawStatus.last_error = "Desktop Context not sent: no highlighted text is staged. Select the text and click Include again, then send."
-      root.showToast(root.rawStatus.last_error, true)
+      // Durable refusal, same shape as a backend one: the toast alone was
+      // replaced by the next status poll, which read as a silent drop.
+      var refusal = "Desktop Context not sent: no highlighted text is staged. Select the text and click Include again, then send."
+      root.rawStatus.last_error = refusal
+      root.showToast(refusal, true)
+      refuseProc.command = ["python3", root.scriptPath(), "local-refusal", "--message", refusal]
+      refuseProc.running = false
+      refuseProc.running = true
       root.rawStatus.state = "idle"
       root.rawStatus.headline = "Ready"
       return
@@ -1020,6 +1026,22 @@ Panel {
             root.attachedFileIsImage = Boolean(data.is_image)
           }
         } catch (e) {}
+      }
+    }
+  }
+
+  Process {
+    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
+    id: refuseProc
+    // Local refusals (no staged capture) persist via the backend so they land
+    // in status.json and history.json like every other refusal; the answer is
+    // ignored, the durable record is the point.
+    stdout: StdioCollector {
+      waitForEnd: false
+      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(refuseProc) }
+      onStreamFinished: {
+        root.fetchStatus()
+        root.fetchHistory()
       }
     }
   }

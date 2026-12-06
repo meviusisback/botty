@@ -402,12 +402,14 @@ os.chmod(APPROVED_STAGING_DIR, 0o700)
 # The ledger MUST live here — in a file, not in module state — because Include
 # and Send are two separate processes (`situation-context` and `ask` are spawned
 # independently by the widget), so any in-process dict is gone before the
-# submit path can consume it. Files are single-use (unlinked on the successful
-# pop) and expire after _SELECTION_CAPTURE_TTL_S.
+# submit path can consume it. _selection_capture_root() prefers XDG_RUNTIME_DIR
+# (per-user tmpfs, cleared at logout) and falls back to this dir, where captured
+# screen text touches disk briefly — a privacy step down the README notes.
+# Files are single-use (unlinked before the read completes) and expire after
+# _SELECTION_CAPTURE_TTL_S.
 SELECTION_CAPTURE_DIR = BOTTY_DATA_DIR / "selection_captures"
 SELECTION_CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
 os.chmod(SELECTION_CAPTURE_DIR, 0o700)
-_SELECTION_CAPTURE_TTL_S = 120  # review now, send now: a stale capture expires
 
 DEFAULT_AUTO_COMPACT_THRESHOLD = 14
 DEFAULT_COMPACT_PRESERVE_TAIL = 4
@@ -2982,13 +2984,22 @@ def _resolve_submit_selection(
     The widget sends, over stdin, the snapshot JSON it staged when the user chose
     to include the selection; its `capture_id` names THAT read. Returns
     (snapshot, "") when the payload is present and well-formed, and
-    (None, refusal) when the request must be refused: no staged capture (the
-    composer shows no selection), a malformed payload, a snapshot without an id,
-    or a snapshot with no text. The refusal is always shown to the user — the
-    request is never "fixed up" by reading the current selection again.
+    (None, refusal) when the request must be refused. Refusal texts are FIXED
+    (never interpolated with screen content). The refusal is always shown to
+    the user — the request is never "fixed up" by reading the current selection
+    again.
 
-    No code path here reads the primary selection: the submit path must never
-    re-read the desktop (that is the HANCORE #16527 finding).
+    The ledger is FILE-BACKED (one 0600 file per id, consumed on read, TTL-
+    pruned on both paths): Include and Send are separate processes, so an
+    in-memory ledger would refuse every real widget flow. No code path here
+    reads the primary selection: the submit path must never re-read the desktop
+    (that is the HANCORE #16527 finding).
+
+    NOTE on what the capture proves: the id attests that THIS backend minted a
+    capture over this text — nothing more. Any local process that can drive the
+    backend's stdin can mint a capture over whatever is highlighted, and any
+    process that can write the ledger dir can forge one; stdin peers are fully
+    trusted by this design. The id is transport integrity, not proof of review.
     """
     if snapshot_arg is None or not str(snapshot_arg).strip():
         return None, ("Desktop Context not sent: no highlighted text is staged. "
@@ -2996,138 +3007,226 @@ def _resolve_submit_selection(
     try:
         snap = json.loads(snapshot_arg)
     except Exception:
-        return None, ("Desktop Context refused: the selection snapshot did not "
-                      "arrive intact. Re-include the highlighted text and send "
-                      "again.")
+        return None, "Desktop Context refused: the selection snapshot did not arrive intact."
     if not isinstance(snap, dict):
-        return None, ("Desktop Context refused: the selection snapshot did not "
-                      "arrive intact. Re-include the highlighted text and send "
-                      "again.")
-    cid = snap.get("capture_id")
-    if not isinstance(cid, str) or not _SELECTION_CAPTURE_ID_RE.match(cid):
-        return None, ("Desktop Context refused: the selection snapshot has no "
-                      "valid capture id. Re-include the highlighted text and "
-                      "send again.")
-    text = snap.get("text")
-    if not isinstance(text, str) or not text.strip():
-        return None, ("Desktop Context refused: the composer shows no captured "
-                      "text to send. If text is still highlighted, include it "
-                      "again and then send.")
-    # The id travels with the composer state; the widget re-sends the SAME id it
-    # staged. Any other id means the payload is not the capture the user saw
-    # (an earlier one, or one minted by nobody) — refuse, never substitute.
+        return None, "Desktop Context refused: the selection snapshot did not arrive intact."
     # Order is deliberate: id FORMAT -> text -> ledger pop. The pop is the
     # consume, so it runs LAST: a text-less submit must not burn the capture,
     # and a malformed body must leave the file in place for the retry.
+    cid = snap.get("capture_id")
+    if not isinstance(cid, str) or not _SELECTION_CAPTURE_ID_RE.match(cid):
+        return None, "Desktop Context refused: the selection snapshot has no valid capture id."
+    text = snap.get("text")
+    if not isinstance(text, str) or not _capture_text_within_cap(text):
+        return None, "Desktop Context refused: the composer shows no captured text to send."
+    # The id travels with the composer state; the widget re-sends the SAME id it
+    # staged. Any other id means the payload is not the capture the user saw
+    # (an earlier one, or one minted by nobody) — refuse, never substitute.
     staged = _pop_selection_capture(cid)
-    if staged is None or staged.get("text") != text:
-        return None, ("Desktop Context refused: the submitted selection does not "
-                      "match the capture the user reviewed (capture id mismatch). "
-                      "Include the highlighted text again and then send.")
+    if staged is None:
+        return None, "Desktop Context refused: capture already used, expired, or not found. Include the highlighted text again."
+    if staged.get("text") != text:
+        return None, "Desktop Context refused: capture mismatch."
     return {"capture_id": cid, "text": text}, ""
 
 
 def _mint_selection_capture_id() -> str:
     """Fresh random id, stamped at capture time and bound to the request.
 
-    Unguessable on purpose: the backend refuses any submitted snapshot whose id
-    was not minted by a real capture (see _resolve_submit_selection), so a
-    snapshot that was never reviewed cannot pass as one.
+    CSPRNG, never a counter, never derived from content or time: the id is what
+    the submit path validates the payload against, so a predictable id would
+    let a forged snapshot pass as a reviewed capture.
     """
-    return secrets.token_hex(8)
+    return secrets.token_hex(16)
 
 
 # A submitted selection snapshot must name a capture id this backend minted
-# (see _mint_selection_capture_id): 16 random bytes, hex.
-_SELECTION_CAPTURE_ID_RE = re.compile(r"^[a-f0-9]{16}$")
+# (see _mint_selection_capture_id): 32 random bytes, hex.
+_SELECTION_CAPTURE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+# A capture is a review-now-send-now contract: past the TTL it is refused with
+# a fixed message (never interpolated with screen content) and pruned.
+_SELECTION_CAPTURE_TTL_S = 120
+# A few live captures is all a working widget needs; a stuck widget looping
+# Include must not be able to fill the directory.
+_MAX_LIVE_SELECTION_CAPTURES = 8
+# Bound the persisted text at BOTH write and read: the snapshot rides the stdin
+# frame (already capped at QUERY_STDIN_MAX_CHARS) and a capture past the cap is
+# refused whole rather than truncated (a truncated selection is not what the
+# user reviewed).
+_MAX_SELECTION_CAPTURE_TEXT = QUERY_STDIN_MAX_CHARS
+
+
+def _selection_capture_root() -> Path:
+    """Where the ledger lives: XDG_RUNTIME_DIR first, data dir as fallback.
+
+    XDG_RUNTIME_DIR is per-user 0700 tmpfs cleared at logout, so captured screen
+    text normally never outlives the session on disk. The fallback touches the
+    data dir (a privacy step down, noted in the README); the choice is made
+    once, here, for both the mint and the consume path.
+    """
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        return Path(xdg) / "botty-selection-captures"
+    return SELECTION_CAPTURE_DIR
+
+
+def _capture_file_path(cid: str) -> Path:
+    """Ledger file name for an id: the validated id + '.json', nothing else.
+
+    The caller must have matched _SELECTION_CAPTURE_ID_RE already; the check is
+    repeated here so no unvalidated string can ever become a path component.
+    """
+    if not _SELECTION_CAPTURE_ID_RE.match(cid):
+        raise ValueError("invalid capture id")
+    return _selection_capture_root() / f"{cid}.json"
+
+
+def _check_capture_dir(dir_path: Path) -> bool:
+    """The ledger dir must be ours, 0700, and not a symlink chain."""
+    try:
+        st = dir_path.lstat()
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        if st.st_uid != os.getuid():
+            return False
+        if st.st_mode & 0o777 != 0o700:
+            os.chmod(dir_path, 0o700)
+        return True
+    except OSError:
+        return False
 
 
 def _prune_selection_captures() -> None:
-    """Drop ledger files past the TTL, on both ledger paths (mint and consume).
+    """Drop ledger files past the TTL and cap the live count.
 
-    A capture is a review-now-send-now contract: one short TTL bounds both the
-    replay window and the disk usage. Failures are silent — pruning must never
-    break a capture or a submit.
+    Runs on both ledger paths (mint and consume). Failures are silent — pruning
+    must never break a capture or a submit.
     """
     try:
+        root = _selection_capture_root()
+        root.mkdir(parents=True, exist_ok=True)
+        if not _check_capture_dir(root):
+            return
         now = time.time()
-        SELECTION_CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
-        for f in SELECTION_CAPTURE_DIR.glob("*.json"):
+        files = []
+        for f in root.glob("*.json"):
             try:
-                if now - f.stat().st_mtime > _SELECTION_CAPTURE_TTL_S:
-                    f.unlink()
+                age = now - f.stat().st_mtime
+                if age > _SELECTION_CAPTURE_TTL_S:
+                    f.unlink(missing_ok=True)
+                else:
+                    files.append((f.stat().st_mtime, f))
             except OSError:
                 continue
+        # Cap live captures: newest survive, oldest are consumed-by-time.
+        if len(files) > _MAX_LIVE_SELECTION_CAPTURES:
+            files.sort(reverse=True)
+            for _, f in files[_MAX_LIVE_SELECTION_CAPTURES:]:
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError:
+                    pass
     except OSError:
         pass
 
 
-def _store_selection_capture(cid: str, text: str) -> None:
+def _store_selection_capture(cid: str, text: str) -> bool:
     """Persist one capture for the cross-process submit to consume.
 
-    One 0600 JSON file per id, in SELECTION_CAPTURE_DIR: the widget spawns
-    `situation-context` and `ask` as separate processes, so a module-level dict
-    would be gone by Send (the bug the file-backed ledger fixes). The id in the
-    file must match the file name — the consumer re-checks it.
+    Per the capture-store spec: dir 0700 user-owned, file created
+    O_CREAT|O_EXCL|O_NOFOLLOW at 0600 holding {id, sha256(text), text, created},
+    fsync'd before the name is returned. Never through an existing path, never
+    a reused id. Returns False when the capture could not be stored (the
+    include flow then simply has no capture to hand back).
     """
-    try:
-        SELECTION_CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
-        os.chmod(SELECTION_CAPTURE_DIR, 0o700)
-    except OSError:
-        pass
     _prune_selection_captures()
+    path = _capture_file_path(cid)
     try:
+        root = path.parent
+        root.mkdir(parents=True, exist_ok=True)
+        if not _check_capture_dir(root):
+            return False
         payload = json.dumps({
             "capture_id": cid,
+            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
             "text": text,
-            "minted_at": time.time(),
+            "created": time.time(),
         })
-        fd, tmp_name = tempfile.mkstemp(dir=str(SELECTION_CAPTURE_DIR),
-                                        prefix=f"{cid}.", suffix=".tmp")
-        tmp_path = Path(tmp_name)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(payload)
-        os.chmod(tmp_path, 0o600)
-        tmp_path.replace(SELECTION_CAPTURE_DIR / f"{cid}.json")
+        # O_EXCL: the id is single-use by construction — an existing file means
+        # a collision or a replay of the mint, and either way we do not write.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, payload.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+    except FileExistsError:
+        return False
     except OSError:
-        # The capture lives only if the file does: a failed write must not leave
-        # a half-tracked id the submit would then refuse (the text can simply be
-        # re-included). Silent because the include flow already succeeded.
-        pass
+        return False
 
 
 def _pop_selection_capture(cid: str) -> Optional[Dict[str, Any]]:
-    """Consume a capture exactly once: read it, unlink it, return it.
+    """Consume a capture EXACTLY once: unlink the name, then read the fd.
 
-    Returns None when the id is unknown, expired, or already consumed. The
-    unlink happens only after the content validated: a replay finds nothing
-    (the file is gone after the first consume), and a capture that was never
-    consumed simply expires via the TTL prune.
+    Spec order: open O_RDONLY|O_NOFOLLOW, fstat (regular file, our uid, 0600,
+    nlink==1), unlink immediately, read from the held descriptor. Unlinking
+    before the read is what makes the consume atomic across processes: a second
+    Send fails at open (the name is gone) and nothing can swap the file between
+    check and read. A read-then-unlink order would let two concurrent Sends
+    both succeed.
     """
-    path = SELECTION_CAPTURE_DIR / f"{cid}.json"
+    _prune_selection_captures()
     try:
-        raw = path.read_text(encoding="utf-8")
+        path = _capture_file_path(cid)
+    except ValueError:
+        return None
+    try:
+        # lstat FIRST: a FIFO would block on open() waiting for a writer, so it
+        # is refused before the open (a regular file is unaffected).
+        st0 = path.lstat()
+        if not stat.S_ISREG(st0.st_mode):
+            return None
+        # O_NONBLOCK: a FIFO swapped in after the lstat would otherwise block
+        # on open; the fstat gate below refuses everything not regular/0600.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.getuid()
+                or stat.S_IMODE(st.st_mode) != 0o600
+                or st.st_nlink != 1):
+            return None
+        # The name is consumed NOW: from here the capture is spendable once.
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raw = os.read(fd, _MAX_SELECTION_CAPTURE_TEXT * 4 + 4096).decode("utf-8", "replace")
+    finally:
+        os.close(fd)
     try:
         cap = json.loads(raw)
     except Exception:
-        try:
-            path.unlink()
-        except OSError:
-            pass
         return None
-    if not isinstance(cap, dict) or cap.get("capture_id") != cid:
-        try:
-            path.unlink()
-        except OSError:
-            pass
+    if not isinstance(cap, dict):
         return None
-    try:
-        path.unlink()
-    except OSError:
-        pass
+    # The stored id must equal the requested id and the text must match the
+    # stored hash: this is what BINDS the id to the text, not just labels it.
+    if (cap.get("capture_id") != cid
+            or not isinstance(cap.get("text"), str)
+            or cap.get("sha256") != hashlib.sha256(cap["text"].encode("utf-8")).hexdigest()):
+        return None
     return cap
+
+
+def _capture_text_within_cap(text: str) -> bool:
+    return 0 < len(text) <= _MAX_SELECTION_CAPTURE_TEXT
 
 
 def get_targeted_situation_context(capture_selection: bool = True,
@@ -3277,9 +3376,12 @@ def get_targeted_situation_context(capture_selection: bool = True,
             "text": selection,
         }
         # File-backed ledger: the widget's Send is a DIFFERENT process, so the
-        # capture must live on disk (0600, TTL-pruned, single-use) for the
-        # submit path to consume. A module-level dict is gone by then.
-        _store_selection_capture(cid, selection)
+        # capture must live on disk (0600, O_EXCL, hash-bound, TTL-pruned,
+        # single-use) for the submit path to consume. A module-level dict is
+        # gone by then. A capture past the text cap is refused whole at submit
+        # (never truncated), so a truncated store write is impossible here too.
+        if _capture_text_within_cap(selection):
+            _store_selection_capture(cid, selection)
     return out
 
 # Untrusted-data fence text, shared by every prompt builder that interpolates
@@ -4406,7 +4508,6 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
         if selection_guard_refusal:
             _release_ask_lock()
             return _ask_refused(selection_guard_refusal)
-        submit_capture_id = (submit_snapshot or {}).get("capture_id")
         submit_selection = (submit_snapshot or {}).get("text") or ""
 
     if screen_context:
@@ -4438,15 +4539,16 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
         })
 
     # The prompt block, built from a fresh situation envelope + the reviewed
-    # capture: one prompt, one id, and no second read of the desktop selection
-    # anywhere in the submit path. The id keeps the text and the envelope
-    # provably paired (the model's answer may echo it).
+    # capture: no second read of the desktop selection anywhere in the submit
+    # path. The capture id is TRANSPORT — it never enters the prompt and never
+    # a durable record (history.json is the one place screen text persists for
+    # the user to read back, and it must not grow a second copy with a
+    # different lifetime) — so it is deliberately not kept on the envelope.
     situation_for_prompt: Optional[Dict[str, Any]] = None
     if situation_context:
         sit = get_targeted_situation_context(capture_selection=False)
         if sit.get("ok"):
             sit["selection"] = submit_selection
-            sit["selection_capture_id"] = submit_capture_id
             situation_for_prompt = sit
         elif submit_selection:
             # The reviewed capture survives an envelope failure — but only the
@@ -4454,7 +4556,6 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
             situation_for_prompt = {
                 "ok": True,
                 "selection": submit_selection,
-                "selection_capture_id": submit_capture_id,
                 "visible_tools": [],
                 "active_app": "Desktop",
                 "active_title": "",
@@ -6578,6 +6679,8 @@ def main():
 
     subparsers.add_parser("history", help="Get conversation history")
     subparsers.add_parser("clear", help="Clear conversation history")
+    refuse_p = subparsers.add_parser("local-refusal", help="Persist a LOCAL widget refusal so the user sees it (status + history, like a backend refusal)")
+    refuse_p.add_argument("--message", dest="message", required=True, help="Fixed refusal text (never interpolated with screen content)")
     
     models_p = subparsers.add_parser("models", help="List active providers and models for an engine")
     models_p.add_argument("--engine", dest="engine", default=None, help="Agent engine name (hermes, omp, claude, codex)")
@@ -6705,6 +6808,12 @@ def main():
         print(json.dumps(get_history(), ensure_ascii=False))
     elif args.command == "clear":
         print(json.dumps(clear_history(), ensure_ascii=False))
+    elif args.command == "local-refusal":
+        # The widget's LOCAL no-capture refusal must be as durable as a backend
+        # one: set_status + a history row, so the next status poll does not
+        # silently replace it. The message is a fixed widget-side string, never
+        # interpolated with screen content.
+        print(json.dumps(_ask_refused(args.message), ensure_ascii=False))
     elif args.command == "models":
         print(json.dumps(get_dynamic_engine_models(args.engine), ensure_ascii=False))
     elif args.command == "set-model":

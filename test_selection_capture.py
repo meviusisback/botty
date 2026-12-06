@@ -45,8 +45,10 @@ is a summary; the harness is the gate. Guards covered:
   test_situation_context_reply_echoes_the_include_request_id
 """
 import hashlib
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -394,8 +396,13 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         # guard from "prune happened to run").
         old = time.time() - (botty_backend._SELECTION_CAPTURE_TTL_S + 10)
         os.utime(cap_file, (old, old))
-        ok, refuse = botty_backend._resolve_submit_selection(
-            json.dumps(sit["selection_capture"]))
+        # Isolate the consume path: the prune running at the start of the pop
+        # would delete the file on its own, which would hide a missing TTL
+        # check inside _pop_selection_capture. With the prune disabled here,
+        # only the consume-time TTL can refuse the aged capture.
+        with mock.patch.object(botty_backend, "_prune_selection_captures"):
+            ok, refuse = botty_backend._resolve_submit_selection(
+                json.dumps(sit["selection_capture"]))
         self.assertIsNone(ok)
         self.assertIn("expired", refuse)
         self.assertFalse(cap_file.exists(),
@@ -477,6 +484,10 @@ class TestSelectionCaptureBinding(unittest.TestCase):
             "capture_id": cid, "text": self._REVIEWED,
             "sha256": hashlib.sha256(self._REVIEWED.encode()).hexdigest()}),
             encoding="utf-8")
+        # The target is otherwise a perfectly consumable capture; only the
+        # symlink at the ledger name must refuse it. Leaving it 0644 would
+        # refuse for the OTHER reason (mode gate) and hide a missing NOFOLLOW.
+        os.chmod(target, 0o600)
         cap_file.unlink()
         cap_file.symlink_to(target)
         ok, refuse = botty_backend._resolve_submit_selection(
@@ -526,17 +537,23 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         # should be) and include: the store must fail AND say so.
         blocker = self.data_dir / "not-a-dir"
         blocker.write_text("i am a file", encoding="utf-8")
+        stderr = io.StringIO()
         with mock.patch.object(botty_backend, "_selection_capture_root",
                                return_value=blocker), \
              mock.patch.object(botty_backend, "_read_primary_selection",
                                return_value=self._REVIEWED), \
-             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
+             mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}), \
+             mock.patch.object(sys, "stderr", stderr):
             sit = botty_backend.get_targeted_situation_context()
         cap = sit["selection_capture"]
         # The mint returned a capture, but the file cannot exist: submit refuses.
         ok, refuse = botty_backend._resolve_submit_selection(json.dumps(cap))
         self.assertIsNone(ok)
         self.assertIn("already used, expired, or not found", refuse)
+        # The store failure itself is on stderr, naming the problem and path.
+        note = stderr.getvalue()
+        self.assertIn("could not persist the selection capture", note)
+        self.assertIn(str(blocker), note)
 
     def test_capture_store_location_is_reported(self):
         """The situation-context payload names which ledger location is in
@@ -917,6 +934,46 @@ class TestQMLSubmitPathWiring(unittest.TestCase):
                       self.src)
         self.assertIn("request_id: rid", self.src)
         self.assertIn('root.stagedCaptureRequestId = rid', self.src)
+
+    # --- round-three finding: closing the panel ends capture consent --------
+
+    def test_close_with_a_capture_in_flight_discards_the_late_reply(self):
+        """Executable close-late-reply-reopen-include cycle (class 1).
+
+        The harness lifts the real functions and signal handlers out of
+        Panel.qml and drives them: close while the include reply is in flight,
+        deliver it afterwards, reopen, try to send, then Include afresh. It
+        fails on the pre-fix tree, where the pending request survived the close.
+        """
+        node = shutil.which("node") or "/usr/bin/node"
+        self.assertTrue(os.path.exists(node), "node is required for the QML harness")
+        script = Path(__file__).with_name("test_panel_capture_close.js")
+        panel = Path(__file__).with_name("Panel.qml")
+        result = subprocess.run([node, str(script), str(panel)],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0,
+                         "capture-close harness failed:\n" + result.stdout + result.stderr)
+
+    def test_close_and_dismissal_end_capture_consent(self):
+        # Both the close button/IPC and outside-click/Escape dismissal flip the
+        # same opened transition, so consent must end there, not only in a
+        # close-specific path.
+        close_handler = self.src[self.src.index("onOpenedChanged:"):
+                                 self.src.index("onIsProcessingChanged:")]
+        self.assertIn("root.endCaptureConsent()", close_handler)
+        self.assertIn("function endCaptureConsent()", self.src)
+        end = self.src[self.src.index("function endCaptureConsent()"):
+                       self.src.index("function fetchSituationContext")]
+        # The pending request id (via the existing cancel helper), the staged
+        # capture and the Include chip's state all go with the close.
+        self.assertIn("root.cancelPendingCaptureRequest()", end)
+        self.assertIn("root.situationContextEnabled = false", end)
+        self.assertIn("root.situationData = null", end)
+        cancel = self.src[self.src.index("function cancelPendingCaptureRequest()"):
+                          self.src.index("function endCaptureConsent()")]
+        self.assertIn('root.pendingCaptureRequestId = ""', cancel)
+        self.assertIn('root.stagedCaptureRequestId = ""', cancel)
+        self.assertIn("root.selectionCapture = null", cancel)
 
 
 if __name__ == "__main__":

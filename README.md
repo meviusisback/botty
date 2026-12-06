@@ -149,7 +149,8 @@ The backend tests are the `test_*.py` files **at the repository root** (there is
 ```bash
 python -m unittest discover -p 'test_*.py'   # every backend suite (security, compaction, preamble, clear-chat, cleanup, resource bounds, engine discovery, selection capture, dictation recording)
 node test_model_sanitize.js   # Model.js sanitizer, pure JS, no Qt needed
-python3 tools/guard_sweep.py  # executable guard-deletion sweep for the capture binding (exit 0 = every guard deletion fails its named test)
+node test_panel_capture_close.js   # Panel.qml close/late-reply/reopen consent harness (also run by the suite)
+python3 tools/guard_sweep.py  # executable guard-deletion sweep for the capture binding and close consent (exit 0 = every guard deletion fails its named test)
 ./redeploy-botty.sh           # copy Panel.qml + botty_backend.py to the installed plugin and restart the shell
 ```
 

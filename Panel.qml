@@ -472,6 +472,19 @@ Panel {
     root.selectionCapture = null
   }
 
+  function endCaptureConsent() {
+    // Closing or dismissing the panel ends the consent the Include granted.
+    // The pending request id is cleared here too, so a reply that arrives after
+    // the close no longer matches anything and is discarded by
+    // captureReplyMatches even if the panel is reopened before it lands. The
+    // staged capture, the Include chip and the chip's payload are cleared with
+    // it: nothing is left for a Send, and a reopened panel needs a fresh
+    // Include before it can send Desktop Context (HANCORE round 3, class 1).
+    root.cancelPendingCaptureRequest()
+    root.situationContextEnabled = false
+    root.situationData = null
+  }
+
   function fetchSituationContext(isIpc) {
     // Every include is a NEW request: whatever an earlier action staged is no
     // longer sendable. Until THIS reply arrives there is no capture for Send.
@@ -876,6 +889,10 @@ Panel {
       focusTimer.start()
       Qt.callLater(function() { root.focusPrompt() })
     } else {
+      // Dismissal and close are both this transition. The user closed the
+      // panel, so the include consent ends here: its pending request, staged
+      // capture and chip are dropped, and a late reply can never reach Send.
+      root.endCaptureConsent()
       root.releasePromptFocus()
     }
   }

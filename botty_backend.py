@@ -1058,6 +1058,66 @@ def _text_from_args(args) -> str:
     return text
 
 
+def read_framed_stdin_with_snapshot(
+        terminator: str, mid_term: Optional[str] = None,
+        max_chars: int = QUERY_STDIN_MAX_CHARS) -> Tuple[str, Optional[str]]:
+    """Read a framed payload that MAY carry a mid-terminated second part.
+
+    The widget sends: the query line(s), a random mid-token line, the Desktop
+    Context snapshot (one JSON line), then the terminator line. Both tokens are
+    random per frame and travel in argv, so no payload line can collide with
+    them (same argument as the terminator itself). With no mid token in the
+    frame the query is the whole payload and the second part is None — that is
+    what a plain CLI caller sends.
+
+    This is what keeps the snapshot out of `argv` too: it names the text the
+    user reviewed, and on a host without hidepid any local process can read
+    another process's command line.
+    """
+    term = str(terminator or "")
+    if not term or len(term) < 8:
+        raise ValueError("stdin terminator too short")
+    mid = str(mid_term or "")
+    if mid and (len(mid) < 8 or mid == term):
+        raise ValueError("stdin mid terminator too short or duplicate")
+    out: List[str] = []
+    snap: List[str] = []
+    in_snap = False
+    total = 0
+    saw_term = False
+    saw_mid = False
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
+    # Chunked read: iterating sys.stdin buffers a whole line first, so a payload with
+    # no newline was materialised in full before the cap could fire.
+    while True:
+        chunk = stream.readline(max_chars + 1 - max(total, 0))
+        if not chunk:
+            break
+        if isinstance(chunk, bytes):
+            chunk = chunk.decode("utf-8", "replace")
+        line = chunk.rstrip("\n")
+        if line == term:
+            saw_term = True
+            break
+        if mid and not in_snap and line == mid:
+            saw_mid = True
+            in_snap = True
+            continue
+        (snap if in_snap else out).append(chunk)
+        total += len(chunk)
+        if total > max_chars:
+            raise ValueError(f"stdin payload exceeds {max_chars} chars")
+    if not saw_term:
+        # A missing terminator means the two sides disagree: refuse rather than
+        # run a prompt that may be truncated or padded by whatever came next.
+        raise ValueError("stdin payload was not terminated")
+    if mid and not saw_mid:
+        # The argv promised a snapshot the frame never opened: a framing
+        # disagreement, so refuse instead of guessing which part is the query.
+        raise ValueError("stdin snapshot frame was not opened")
+    return "".join(out), ("".join(snap) if saw_mid else None)
+
+
 def read_framed_stdin(terminator: str, max_chars: int = QUERY_STDIN_MAX_CHARS) -> str:
     """Read the prompt from stdin up to a terminator LINE.
 
@@ -1070,33 +1130,8 @@ def read_framed_stdin(terminator: str, max_chars: int = QUERY_STDIN_MAX_CHARS) -
     local process can read another process's command line, so the payload must
     never be an argument.
     """
-    term = str(terminator or "")
-    if not term or len(term) < 8:
-        raise ValueError("stdin terminator too short")
-    out = []
-    total = 0
-    saw_term = False
-    stream = getattr(sys.stdin, "buffer", sys.stdin)
-    # Chunked read: iterating sys.stdin buffers a whole line first, so a payload with
-    # no newline was materialised in full before the cap could fire.
-    while True:
-        chunk = stream.readline(max_chars + 1 - max(total, 0))
-        if not chunk:
-            break
-        if isinstance(chunk, bytes):
-            chunk = chunk.decode("utf-8", "replace")
-        if chunk.rstrip("\n") == term:
-            saw_term = True
-            break
-        out.append(chunk)
-        total += len(chunk)
-        if total > max_chars:
-            raise ValueError(f"stdin payload exceeds {max_chars} chars")
-    if not saw_term:
-        # A missing terminator means the two sides disagree: refuse rather than
-        # run a prompt that may be truncated or padded by whatever came next.
-        raise ValueError("stdin payload was not terminated")
-    return "".join(out)
+    payload, _snap = read_framed_stdin_with_snapshot(terminator, None, max_chars)
+    return payload
 
 
 def cap_text(text: str, max_chars: int) -> str:
@@ -2929,8 +2964,86 @@ def _read_primary_selection(max_chars: int = MAX_SELECTION_CHARS) -> str:
         return ""
 
 
-def get_targeted_situation_context() -> Dict[str, Any]:
-    """Derives visible tools & environment on the active workspace in <10ms without taking a screenshot."""
+def _resolve_submit_selection(
+        snapshot_arg: Optional[str]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Bind the submitted Desktop Context to the capture the user reviewed.
+
+    The widget sends, over stdin, the snapshot JSON it staged when the user chose
+    to include the selection; its `capture_id` names THAT read. Returns
+    (snapshot, "") when the payload is present and well-formed, and
+    (None, refusal) when the request must be refused: no staged capture (the
+    composer shows no selection), a malformed payload, a snapshot without an id,
+    or a snapshot with no text. The refusal is always shown to the user — the
+    request is never "fixed up" by reading the current selection again.
+
+    No code path here reads the primary selection: the submit path must never
+    re-read the desktop (that is the HANCORE #16527 finding).
+    """
+    if snapshot_arg is None or not str(snapshot_arg).strip():
+        return None, ("Desktop Context not sent: no highlighted text is staged. "
+                      "Select the text and click Include again, then send.")
+    try:
+        snap = json.loads(snapshot_arg)
+    except Exception:
+        return None, ("Desktop Context refused: the selection snapshot did not "
+                      "arrive intact. Re-include the highlighted text and send "
+                      "again.")
+    if not isinstance(snap, dict):
+        return None, ("Desktop Context refused: the selection snapshot did not "
+                      "arrive intact. Re-include the highlighted text and send "
+                      "again.")
+    cid = snap.get("capture_id")
+    if not isinstance(cid, str) or not _SELECTION_CAPTURE_ID_RE.match(cid):
+        return None, ("Desktop Context refused: the selection snapshot has no "
+                      "valid capture id. Re-include the highlighted text and "
+                      "send again.")
+    text = snap.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return None, ("Desktop Context refused: the composer shows no captured "
+                      "text to send. If text is still highlighted, include it "
+                      "again and then send.")
+    # The id travels with the composer state; the widget re-sends the SAME id it
+    # staged. Any other id means the payload is not the capture the user saw
+    # (an earlier one, or one minted by nobody) — refuse, never substitute.
+    staged = _staged_selection_captures.pop(cid, None)
+    if staged is None or staged.get("text") != text:
+        return None, ("Desktop Context refused: the submitted selection does not "
+                      "match the capture the user reviewed (capture id mismatch). "
+                      "Include the highlighted text again and then send.")
+    return {"capture_id": cid, "text": text}, ""
+
+
+def _mint_selection_capture_id() -> str:
+    """Fresh random id, stamped at capture time and bound to the request.
+
+    Unguessable on purpose: the backend refuses any submitted snapshot whose id
+    was not minted by a real capture (see _resolve_submit_selection), so a
+    snapshot that was never reviewed cannot pass as one.
+    """
+    return secrets.token_hex(8)
+
+
+# Captures minted by situation-context on THIS backend, waiting to be consumed
+# by their submit. A capture id is spendable exactly once (one capture, one
+# submission): a replayed or forged id finds nothing here and is refused.
+_staged_selection_captures: Dict[str, Dict[str, Any]] = {}
+
+
+# A submitted selection snapshot must name a capture id this backend minted
+# (see _mint_selection_capture_id): 16 random bytes, hex.
+_SELECTION_CAPTURE_ID_RE = re.compile(r"^[a-f0-9]{16}$")
+
+
+def get_targeted_situation_context(capture_selection: bool = True,
+                                   capture_id: Optional[str] = None) -> Dict[str, Any]:
+    """Derives visible tools & environment on the active workspace in <10ms without taking a screenshot.
+
+    This is the ONLY place the primary selection is read, and it runs when the
+    user chooses to include the selection — not at Send. The text read here is
+    stamped with a fresh capture id and returned to the widget, which hands the
+    captured value (and that id) back through the submit path. With
+    capture_selection=False the desktop selection is not read at all.
+    """
     start_t = time.perf_counter()
     active_win = hypr_ipc_query("j/activewindow") or {}
     active_ws = hypr_ipc_query("j/activeworkspace") or {}
@@ -3039,12 +3152,17 @@ def get_targeted_situation_context() -> Dict[str, Any]:
             
         tools_list.append(tool_info)
 
-    # Active selection (mouse highlight)
-    selection = _read_primary_selection()
+    # Active selection (mouse highlight): read HERE, at include time, and stamped
+    # with a fresh capture id. The submit path consumes the captured value and
+    # never re-reads the desktop selection (HANCORE #16527). With
+    # capture_selection=False (status calls) the desktop is not read at all.
+    selection = ""
+    if capture_selection:
+        selection = _read_primary_selection()
 
     elapsed_ms = int((time.perf_counter() - start_t) * 1000)
 
-    return {
+    out = {
         "ok": True,
         "active_workspace": ws_id,
         "active_app": primary_app,
@@ -3056,6 +3174,16 @@ def get_targeted_situation_context() -> Dict[str, Any]:
         "elapsed_ms": elapsed_ms,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
     }
+    if capture_selection:
+        cid = capture_id or _mint_selection_capture_id()
+        out["selection_capture"] = {
+            "capture_id": cid,
+            "text": selection,
+        }
+        # Register the capture so the id the widget carries back is one THIS
+        # backend minted for exactly this text (mismatch/replay refusal).
+        _staged_selection_captures[cid] = {"capture_id": cid, "text": selection}
+    return out
 
 # Untrusted-data fence text, shared by every prompt builder that interpolates
 # content the model did not originate (screen, clipboard, window titles, files).
@@ -3149,7 +3277,11 @@ def format_situation_prompt(ctx: Dict[str, Any]) -> str:
 
     selection = _untrusted_inline(ctx.get("selection", ""), 1000)
     if selection:
-        lines.append(f"- Active Mouse Highlighted Text: \"{selection}\"")
+        # The capture id names the read the user reviewed: it travels with the
+        # text so the submitted payload is provably the reviewed capture.
+        cid = _untrusted_inline(ctx.get("selection_capture_id", ""), 40)
+        stamp = f" (selection capture {cid})" if cid else ""
+        lines.append(f"- Active Mouse Highlighted Text{stamp}: \"{selection}\"")
         
     lines.append("[END CONTEXT]")
     return "\n".join(lines)
@@ -4096,7 +4228,7 @@ def add_history_message(role: str, content: str, attachments: Optional[List[Dict
     _bump_history_rev(history)
     save_json_file(HISTORY_FILE, history)
 
-def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[str] = None, screen_context: bool = False, situation_context: bool = False, model: Optional[str] = None, provider: Optional[str] = None, bypass_sandbox: bool = False, approve_id: Optional[str] = None, deny_id: Optional[str] = None) -> Dict[str, Any]:
+def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[str] = None, screen_context: bool = False, situation_context: bool = False, model: Optional[str] = None, provider: Optional[str] = None, bypass_sandbox: bool = False, approve_id: Optional[str] = None, deny_id: Optional[str] = None, selection_snapshot: Optional[str] = None) -> Dict[str, Any]:
     if not query.strip() and not image_path and not file_path and not screen_context and not situation_context:
         return _ask_refused("Nothing to send: the message is empty and no attachment, "
                             "image or screen context was provided.")
@@ -4165,9 +4297,19 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     attached_file_info: Optional[Dict[str, Any]] = None
 
     if situation_context:
-        sit = get_targeted_situation_context()
-        if sit.get("ok"):
-            situation_data = sit
+        # HANCORE #16527: the submitted snapshot IS the highlighted text the user
+        # reviewed when they chose to include it. It arrives over stdin, bound to
+        # a capture id; a missing id means the composer staged no selection, and
+        # a mismatched id means the payload is not the reviewed one. Either way
+        # the request is refused — re-reading the primary selection here (the old
+        # behaviour) could hand the model a selection the user never saw, or one
+        # that changed between Include and Send.
+        submit_snapshot, selection_guard_refusal = _resolve_submit_selection(selection_snapshot)
+        if selection_guard_refusal:
+            _release_ask_lock()
+            return _ask_refused(selection_guard_refusal)
+        submit_capture_id = (submit_snapshot or {}).get("capture_id")
+        submit_selection = (submit_snapshot or {}).get("text") or ""
 
     if screen_context:
         cap = capture_screen(mode="activewindow")
@@ -4196,6 +4338,29 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
             "visible_tools_count": len(situation_data.get("visible_tools", [])),
             "is_screen_capture": False
         })
+
+    # The prompt block, built from a fresh situation envelope + the reviewed
+    # capture: one prompt, one id, and no second read of the desktop selection
+    # anywhere in the submit path. The id keeps the text and the envelope
+    # provably paired (the model's answer may echo it).
+    situation_for_prompt: Optional[Dict[str, Any]] = None
+    if situation_context:
+        sit = get_targeted_situation_context(capture_selection=False)
+        if sit.get("ok"):
+            sit["selection"] = submit_selection
+            sit["selection_capture_id"] = submit_capture_id
+            situation_for_prompt = sit
+        elif submit_selection:
+            # The reviewed capture survives an envelope failure — but only the
+            # capture: the envelope is never allowed to mint selection text.
+            situation_for_prompt = {
+                "ok": True,
+                "selection": submit_selection,
+                "selection_capture_id": submit_capture_id,
+                "visible_tools": [],
+                "active_app": "Desktop",
+                "active_title": "",
+            }
 
     if target_image and os.path.exists(target_image):
         win_title = ""
@@ -4258,8 +4423,8 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     # slot was claimed (a refused bypass must not leave the slot held). Raw context
     # sources are skipped entirely on the bypass run.
 
-    if situation_data and not bypass_sandbox:
-        sit_prompt = format_situation_prompt(situation_data)
+    if situation_for_prompt and not bypass_sandbox:
+        sit_prompt = format_situation_prompt(situation_for_prompt)
         if sit_prompt:
             # format_situation_prompt() carries UNTRUSTED_NOTE inside the block;
             # appending it here again put a second warning after [END CONTEXT].
@@ -4322,7 +4487,7 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
         # send a fixed sentence, but the backend cannot rely on its caller.
         user_query = ""
     else:
-        user_query = query.strip() if query.strip() else ("Analyze the attached file." if attached_file_info else ("Analyze the current desktop situation and active tools." if situation_data else "Analyze the attached screenshot context."))
+        user_query = query.strip() if query.strip() else ("Analyze the attached file." if attached_file_info else ("Analyze the current desktop situation and active tools." if situation_for_prompt else "Analyze the attached screenshot context."))
         prompt_parts.append(user_query)
     final_prompt = "\n".join(prompt_parts)
 
@@ -4755,7 +4920,8 @@ def ask(query: str, image_path: Optional[str] = None, file_path: Optional[str] =
         screen_context: bool = False, situation_context: bool = False,
         model: Optional[str] = None, provider: Optional[str] = None,
         bypass_sandbox: bool = False, approve_id: Optional[str] = None,
-        deny_id: Optional[str] = None) -> Dict[str, Any]:
+        deny_id: Optional[str] = None,
+        selection_snapshot: Optional[str] = None) -> Dict[str, Any]:
     """Entry point guard: an exception must not leave the ask slot claimed.
 
     Prompt assembly (status write, query file, chmod, history) runs while the
@@ -4774,7 +4940,7 @@ def ask(query: str, image_path: Optional[str] = None, file_path: Optional[str] =
     args = (query, image_path, file_path, screen_context, situation_context,
             model, provider, bypass_sandbox, approve_id, deny_id)
     try:
-        return _ask_body(*args)
+        return _ask_body(*args, selection_snapshot=selection_snapshot)
     except Exception as exc:  # noqa: BLE001 - deliberate catch-all at the boundary
         detail = f"{type(exc).__name__}: {exc}"
         # W6: without the stack this is visible but undiagnosable.
@@ -6279,6 +6445,7 @@ def main():
     ask_p.add_argument("--deny-id", dest="deny_id", default=None, help="Id of the sandbox permission proposal the user refused: it is retired so the same card cannot be approved later")
     ask_p.add_argument("--query-stdin", dest="query_stdin", action="store_true", help="Read the prompt from stdin (keeps it out of argv)")
     ask_p.add_argument("--stdin-end", dest="stdin_end", default=None, help="Terminator line for --query-stdin")
+    ask_p.add_argument("--stdin-snap", dest="stdin_snap", default=None, help="Mid-terminator line starting the selection-snapshot frame inside --query-stdin (widget callers only)")
 
     inspect_p = subparsers.add_parser("inspect-file", help="Inspect file metadata")
     inspect_p.add_argument("path", help="Path to file")
@@ -6384,9 +6551,12 @@ def main():
         print(json.dumps(get_status(), ensure_ascii=False))
     elif args.command == "ask":
         query_text = args.query
+        selection_snapshot = None
         if getattr(args, "query_stdin", False):
             try:
-                query_text = read_framed_stdin(getattr(args, "stdin_end", "") or "")
+                query_text, selection_snapshot = read_framed_stdin_with_snapshot(
+                    getattr(args, "stdin_end", "") or "",
+                    getattr(args, "stdin_snap", None) or None)
             except Exception as e:
                 print(json.dumps({"ok": False, "error": f"Bad stdin payload: {e}"},
                                  ensure_ascii=False))
@@ -6395,7 +6565,7 @@ def main():
             # The user refused this card: retire it before the refusal message is
             # sent, so the same proposal cannot be approved afterwards.
             _deny_approved_proposal(str(args.deny_id))
-        res = ask(query_text, image_path=args.image, file_path=args.file, screen_context=args.screen, situation_context=args.situation, model=args.model, provider=args.provider, bypass_sandbox=getattr(args, 'bypass_sandbox', False), approve_id=getattr(args, 'approve_id', None), deny_id=getattr(args, 'deny_id', None))
+        res = ask(query_text, image_path=args.image, file_path=args.file, screen_context=args.screen, situation_context=args.situation, model=args.model, provider=args.provider, bypass_sandbox=getattr(args, 'bypass_sandbox', False), approve_id=getattr(args, 'approve_id', None), deny_id=getattr(args, 'deny_id', None), selection_snapshot=selection_snapshot)
         print(json.dumps(res, ensure_ascii=False))
     elif args.command == "inspect-file":
         print(json.dumps(inspect_file(args.path), ensure_ascii=False))

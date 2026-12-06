@@ -245,6 +245,15 @@ Panel {
   // Situation Context & Visual Screenshot state
   property bool situationContextEnabled: false
   property var situationData: null
+  // The selection capture staged at include time: { capture_id, text }. The id
+  // binds the submit to the text the user reviewed — the submit path carries
+  // BOTH to the backend, which refuses when they do not match (no re-read of
+  // the desktop selection at Send; HANCORE #16527).
+  property var selectionCapture: null
+  // Query staged by an IPC captureAndAsk verb: it is sent by the situation
+  // collector once the include-time capture has come back (so the submit carries
+  // a real capture id, never a chip without one).
+  property string pendingIpcQuery: ""
   property bool screenContextEnabled: false
   property var lastCaptureInfo: null
 
@@ -509,6 +518,23 @@ Panel {
   // user's draft and staged attachment across the click.
   property bool keepDraftOnSend: false
 
+  // The composer's capture state as the submit path sees it:
+  // - both flags set       -> send the capture the user reviewed (id + text)
+  // - include w/o capture  -> the composer shows a chip but no capture was
+  //                            staged: refuse, tell the user to re-include
+  // - capture w/o include  -> the capture is not part of this request
+  function resolveSubmittedSnapshot(useSituation) {
+    if (!useSituation) {
+      root.selectionCapture = null
+      return null
+    }
+    var cap = root.selectionCapture
+    if (!cap || !cap.capture_id || !String(cap.text || "").length) {
+      return null
+    }
+    return JSON.stringify({ capture_id: String(cap.capture_id), text: String(cap.text) })
+  }
+
   function sendQuery(text, filePath, useScreen, useSituation, bypassSandbox, approveId, denyId) {
     // Consume the flag immediately: an early return below used to leave it latched,
     // so the NEXT ordinary send silently dropped the staged attachment.
@@ -524,6 +550,18 @@ Panel {
     var sit = (useSituation !== undefined) ? useSituation : root.situationContextEnabled
 
     if (!q.trim() && !fpath && !scr && !sit) return
+
+    // HANCORE #16527: Send must carry the capture the user reviewed, never a
+    // fresh read. The composer with the chip on but no staged capture is a
+    // refusal, not a re-read: the user re-includes the text explicitly.
+    var snapshotPayload = root.resolveSubmittedSnapshot(sit)
+    if (sit && !snapshotPayload) {
+      root.rawStatus.last_error = "Desktop Context not sent: no highlighted text is staged. Select the text and click Include again, then send."
+      root.showToast(root.rawStatus.last_error, true)
+      root.rawStatus.state = "idle"
+      root.rawStatus.headline = "Ready"
+      return
+    }
 
     // Flags first; the prompt is NOT an argument — it goes over stdin below, so
     // it cannot be parsed as an option and cannot be read from /proc.
@@ -563,7 +601,17 @@ Panel {
     cmd.push("--query-stdin")
     cmd.push("--stdin-end")
     cmd.push(stdinToken)
-    root.pendingStdinPayload = q + "\n" + stdinToken + "\n"
+    // The reviewed selection snapshot rides the same stdin frame, behind its own
+    // mid token: argv carries only nonces, never the reviewed text.
+    var stdinPayload = q + "\n"
+    if (snapshotPayload) {
+      var snapToken = root.newStdinToken()
+      cmd.push("--stdin-snap")
+      cmd.push(snapToken)
+      stdinPayload += snapToken + "\n" + snapshotPayload + "\n"
+    }
+    stdinPayload += stdinToken + "\n"
+    root.pendingStdinPayload = stdinPayload
 
     askProc.command = cmd
     askProc.running = true
@@ -583,6 +631,10 @@ Panel {
       root.lastCaptureInfo = null
       root.situationData = null
     }
+    // The staged capture is consumed by this send regardless of keepDraft (an
+    // approval never carries a capture, and a stale one must never ride a later
+    // request): the id was minted for THIS submission.
+    root.selectionCapture = null
     root.fetchHistory()
     root.scrollChatToEnd()
     Qt.callLater(function() {
@@ -1038,6 +1090,25 @@ Panel {
             root.situationData = data
             root.situationContextEnabled = true
             root.screenContextEnabled = false
+            // Include-time capture: whatever the backend read RIGHT NOW is what
+            // the user chose to include. The stamped id travels with the composer
+            // state and the submit hands the captured value back — Send never
+            // re-reads the selection (HANCORE #16527).
+            if (data.selection && data.selection.length > 0 && data.selection_capture && data.selection_capture.capture_id) {
+              root.selectionCapture = {
+                capture_id: String(data.selection_capture.capture_id),
+                text: String(data.selection_capture.text || data.selection)
+              }
+            } else {
+              root.selectionCapture = null
+            }
+            // An IPC captureAndAsk staged a query: now that the include-time
+            // capture exists, send it the ordinary way (composer flag on).
+            if (root.pendingIpcQuery.length > 0) {
+              var q = root.pendingIpcQuery
+              root.pendingIpcQuery = ""
+              root.sendQuery(q, "", false, true)
+            }
           }
         } catch (e) {}
       }
@@ -1501,12 +1572,22 @@ Panel {
     // The sibling verbs switch to the chat view first; without it the query ran
     // behind whatever view was current and the answer was never shown.
     function ask(query: string): void { root.currentView = "chat"; root.open(); focusTimer.start(); root.sendQuery(query, "", false, false) }
-    function captureAndAsk(query: string): void { root.currentView = "chat"; root.open(); focusTimer.start(); root.sendQuery(query, "", false, true) }
+    // IPC verbs must go through the same include-time capture as the composer:
+    // stage the situation context first (which stamps the capture id), then send
+    // with the composer flag on so the capture rides the frame.
+    function captureAndAsk(query: string): void {
+      root.currentView = "chat"
+      root.open()
+      focusTimer.start()
+      root.pendingIpcQuery = String(query || "")
+      root.fetchSituationContext()
+    }
     function situationContext(): void {
       root.currentView = "chat"
       if (root.opened && root.situationContextEnabled) {
         root.situationContextEnabled = false
         root.situationData = null
+        root.selectionCapture = null
       } else {
         root.fetchSituationContext()
         if (!root.opened) {
@@ -1546,12 +1627,19 @@ Panel {
     function toggle(): void { root.toggle(); if (root.opened) { focusTimer.start(); Qt.callLater(function() { root.focusPrompt() }) } }
     function refresh(): void { root.fetchStatus(); root.fetchHistory() }
     function ask(query: string): void { root.currentView = "chat"; if (!root.opened) root.toggle(); focusTimer.start(); root.sendQuery(query, "", false, false) }
-    function captureAndAsk(query: string): void { root.currentView = "chat"; if (!root.opened) root.toggle(); focusTimer.start(); root.sendQuery(query, "", false, true) }
+    function captureAndAsk(query: string): void {
+      root.currentView = "chat"
+      if (!root.opened) root.toggle()
+      focusTimer.start()
+      root.pendingIpcQuery = String(query || "")
+      root.fetchSituationContext()
+    }
     function situationContext(): void {
       root.currentView = "chat"
       if (root.opened && root.situationContextEnabled) {
         root.situationContextEnabled = false
         root.situationData = null
+        root.selectionCapture = null
       } else {
         root.fetchSituationContext()
         if (!root.opened) {
@@ -1601,6 +1689,7 @@ Panel {
         if (root.opened && root.situationContextEnabled) {
           root.situationContextEnabled = false
           root.situationData = null
+          root.selectionCapture = null
         } else {
           root.fetchSituationContext()
           root.open()
@@ -1640,6 +1729,7 @@ Panel {
         if (root.opened && root.situationContextEnabled) {
           root.situationContextEnabled = false
           root.situationData = null
+          root.selectionCapture = null
         } else {
           root.fetchSituationContext()
           root.open()
@@ -3233,7 +3323,17 @@ Panel {
                   text: {
                     if (root.situationContextEnabled) {
                       var sum2 = Model.formatSituationSummary(root.situationData)
-                      return sum2.subtitle
+                      // The chip shows exactly what Send will hand the model: the
+                      // staged capture when one is bound, a nudge to re-include
+                      // when it is not (HANCORE #16527 — Send never re-reads).
+                      if (root.selectionCapture && String(root.selectionCapture.text || "").length > 0) {
+                        var t = String(root.selectionCapture.text).replace(/\s+/g, " ").trim()
+                        if (t.length > 32) t = t.substring(0, 32) + "…"
+                        return (sum2.subtitle.replace(" • Text selection captured", "")
+                                + " • Selected: \"" + t + "\"")
+                      }
+                      return sum2.subtitle.replace(" • Text selection captured",
+                                                   " • No text staged — include again")
                     }
                     if (root.screenContextEnabled && root.lastCaptureInfo && root.lastCaptureInfo.active_window) {
                       return "Visual Screenshot: " + (root.lastCaptureInfo.active_window.class || "App") + " (Multimodal image)"
@@ -3267,6 +3367,7 @@ Panel {
                   root.situationContextEnabled = false
                   root.lastCaptureInfo = null
                   root.situationData = null
+                  root.selectionCapture = null
                 }
               }
             }
@@ -3313,6 +3414,7 @@ Panel {
                   } else {
                     root.situationContextEnabled = false
                     root.situationData = null
+                    root.selectionCapture = null
                   }
                 }
               }

@@ -62,6 +62,12 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         self.data_dir = Path(self.test_dir.name) / "data"
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.state_db = Path(self.test_dir.name) / "state.db"
+        # The ledger root prefers XDG_RUNTIME_DIR at call time. The ambient env
+        # may point it somewhere unusable on this host (or not exist); the tests
+        # own this path the way they own every other state dir, so a host
+        # whose XDG_RUNTIME_DIR is unwritable cannot fail the fixtures.
+        self.orig_xdg = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = str(self.data_dir / "xdg-run")
 
         self.orig = {}
         for name in ("BOTTY_DATA_DIR", "HISTORY_FILE", "HISTORY_ARCHIVE_FILE",
@@ -99,6 +105,11 @@ class TestSelectionCaptureBinding(unittest.TestCase):
     def tearDown(self):
         for name, val in self.orig.items():
             setattr(botty_backend, name, val)
+        # Restore the ambient XDG_RUNTIME_DIR the fixtures took over.
+        if self.orig_xdg is None:
+            os.environ.pop("XDG_RUNTIME_DIR", None)
+        else:
+            os.environ["XDG_RUNTIME_DIR"] = self.orig_xdg
         self.test_dir.cleanup()
 
     # --- helpers -------------------------------------------------------------
@@ -698,6 +709,10 @@ class TestCrossProcessCaptureContract(unittest.TestCase):
         data_dir = Path(tempfile.mkdtemp(prefix="botty-xproc-"))
         env = dict(os.environ)
         env["HOME"] = str(data_dir)  # BOTTY_DATA_DIR = ~/.local/share/botty
+        # The subprocess pair must use THE SAME private ledger: the ambient
+        # XDG_RUNTIME_DIR may point somewhere unusable on this host (read-only
+        # home), so the test owns it like it owns HOME.
+        env["XDG_RUNTIME_DIR"] = str(data_dir / "xdg-run")
 
         try:
             # Process A (Include): mint the capture. The selection read is

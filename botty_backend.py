@@ -339,19 +339,40 @@ VOICE_PID_FILE = BOTTY_DATA_DIR / "voice_record.pid"
 def _voice_wav_file() -> Path:
     """Where dictation audio lives.
 
-    Never a fixed name in world-writable /tmp: the recording is the user's voice,
-    a predictable path there is readable by other users, and `ffmpeg -y` would
-    follow a symlink planted at it. XDG_RUNTIME_DIR is per-user 0700 and dies at
-    logout; the profile dir (0700) is the fallback.
+    Never a fixed name in a world-writable directory: the recording is the
+    user's voice, a predictable path in /tmp is readable by other users, and
+    `ffmpeg -y` would follow a symlink planted at it.
+
+    Order: XDG_RUNTIME_DIR (per-user 0700, tmpfs, dies at logout) first; the
+    per-user profile dir (0700) second; and when neither can be created — a
+    read-only or missing HOME with no runtime dir — a PRIVATE temp directory
+    from tempfile.mkdtemp(prefix="botty-dictation-"): mode 0700 with an
+    unpredictable name, so the recording is never written into a shared or
+    world-writable directory and a planted symlink cannot pre-exist the name.
+    The recording is TRANSIENT: it is deleted right after transcription
+    (dictate_stop removes the wav once it has been read), so the private temp
+    dir holds the file for seconds, never across sessions.
     """
-    root = Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR") else BOTTY_DATA_DIR
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        root = Path(xdg)
+    else:
+        root = BOTTY_DATA_DIR
     d = root / "botty-dictation"
     try:
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
+        return d / "dictation.wav"
     except OSError:
-        return root / "dictation.wav"
-    return d / "dictation.wav"
+        pass
+    # Last resort: a private 0700 temp dir. mkdtemp guarantees both the mode
+    # and that the name did not exist before (no symlink can be planted).
+    try:
+        return Path(tempfile.mkdtemp(prefix="botty-dictation-")) / "dictation.wav"
+    except OSError:
+        # Nothing private is creatable at all: refuse the recording rather than
+        # write the user's voice into a world-readable place.
+        raise RuntimeError("no private directory available for dictation audio")
 
 
 def _pid_is_ffmpeg(pid: int) -> bool:
@@ -5788,8 +5809,9 @@ def dictate_stop() -> Dict[str, Any]:
         text_lines = [l for l in output_lines if not l.startswith("Loading audio file") and not l.startswith("Audio format") and not l.startswith("Processing") and not re.search(r"^\d{4}-\d{2}-\d{2}T", l) and not l.startswith("whisper_")]
         transcribed = " ".join(text_lines).strip()
         try:
-            # The audio does not outlive its transcript (kept only on failure, so
-            # a failed run can be retried).
+            # The audio is TRANSIENT: it does not outlive its transcript (kept
+            # only on failure, so a failed run can be retried), so the private
+            # dir holds it for seconds.
             wav.unlink(missing_ok=True)
         except OSError:
             pass

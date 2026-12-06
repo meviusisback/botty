@@ -375,6 +375,102 @@ def _voice_wav_file() -> Path:
         raise RuntimeError("no private directory available for dictation audio")
 
 
+def _voice_recording_path_file() -> Path:
+    """Sidecar naming the wav _voice_wav_file chose for THIS recording.
+
+    Start and Stop are separate processes. Resolving the path again at Stop
+    re-runs the mkdtemp fallback and can land in a DIFFERENT directory, so Stop
+    looked where no recording existed while the real file stayed behind. The
+    absolute path is recorded once at start and reused by stop and abort.
+    """
+    return VOICE_PID_FILE.with_name("voice_recording.path")
+
+
+def _dictation_dir_is_private(wav: Path) -> bool:
+    """The recording dir must be a real 0700 directory owned by this user."""
+    try:
+        st = wav.parent.lstat()
+    except OSError:
+        return False
+    return (stat.S_ISDIR(st.st_mode)
+            and st.st_uid == os.getuid()
+            and stat.S_IMODE(st.st_mode) == 0o700)
+
+
+def _unlink_quiet(path: Optional[Path]) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _cleanup_dictation_dir(wav: Optional[Path]) -> None:
+    """Remove the empty mkdtemp fallback dir; never touch a shared directory."""
+    if wav is None or not wav.parent.name.startswith("botty-dictation-"):
+        return
+    try:
+        wav.parent.rmdir()
+    except OSError:
+        pass
+
+
+def _store_recorded_voice_path(wav: Path) -> None:
+    state = _voice_recording_path_file()
+    _ensure_dir(state.parent)
+    _write_private_file(state, str(wav))
+
+
+def _load_recorded_voice_path() -> Optional[Path]:
+    """Read the path recorded at start. NEVER resolves the fallback again."""
+    state = _voice_recording_path_file()
+    try:
+        st0 = state.lstat()
+        if (not stat.S_ISREG(st0.st_mode)
+                or st0.st_uid != os.getuid()
+                or stat.S_IMODE(st0.st_mode) != 0o600
+                or st0.st_nlink != 1):
+            return None
+        fd = os.open(state, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.getuid()
+                or stat.S_IMODE(st.st_mode) != 0o600
+                or st.st_nlink != 1):
+            return None
+        raw = os.read(fd, 4096).decode("utf-8", "replace").strip()
+    finally:
+        os.close(fd)
+    if not raw:
+        return None
+    wav = Path(raw)
+    if not wav.is_absolute() or wav.name != "dictation.wav":
+        return None
+    if not _dictation_dir_is_private(wav):
+        return None
+    return wav
+
+
+def _clear_voice_state() -> None:
+    _unlink_quiet(_voice_recording_path_file())
+    _unlink_quiet(VOICE_PID_FILE)
+
+
+def _stop_voice_process() -> None:
+    """Signal ONLY our own ffmpeg; a foreign PID value is ignored."""
+    try:
+        pid = int(VOICE_PID_FILE.read_text().strip())
+        if _pid_is_ffmpeg(pid):
+            os.kill(pid, 15)
+            time.sleep(0.3)
+    except Exception:
+        pass
+
+
 def _pid_is_ffmpeg(pid: int) -> bool:
     """The PID file is state on disk: only ever signal a process that is ours."""
     if pid <= 1:
@@ -3462,6 +3558,22 @@ def get_targeted_situation_context(capture_selection: bool = True,
             _store_selection_capture(cid, selection)
     return out
 
+
+def _situation_context_payload(request_id: Optional[str] = None) -> Dict[str, Any]:
+    """situation-context reply, always carrying the caller's request id.
+
+    The widget binds a reply to the include action that started it. Echoing the
+    id in BOTH the success and failure reply is what lets the widget discard a
+    late reply for an earlier include instead of adopting it as the current one.
+    """
+    try:
+        out = get_targeted_situation_context()
+    except Exception:
+        out = {"ok": False, "error": "Desktop Context capture failed."}
+    if request_id:
+        out["request_id"] = str(request_id)
+    return out
+
 # Untrusted-data fence text, shared by every prompt builder that interpolates
 # content the model did not originate (screen, clipboard, window titles, files).
 UNTRUSTED_NOTE = (
@@ -5753,53 +5865,84 @@ def dictate_start() -> Dict[str, Any]:
     if VOICE_PID_FILE.exists():
         dictate_stop()
 
-    wav = _voice_wav_file()
-    if wav.exists():
-        try:
-            wav.unlink()
-        except OSError:
-            pass
+    # A crash can leave the recorded-path sidecar without a PID file: clean that
+    # stale recording before claiming the next one.
+    stale = _load_recorded_voice_path()
+    if stale is not None:
+        _unlink_quiet(stale)
+        _cleanup_dictation_dir(stale)
+    _clear_voice_state()
+
+    # Resolve/validate the capture directory ONCE. If no private path can be
+    # produced, refuse the recording; do not fall through to a second directory.
+    try:
+        wav = Path(_voice_wav_file()).absolute()
+    except Exception as e:
+        return {"ok": False, "error": f"Cannot start recording: {e}"}
+    if not _dictation_dir_is_private(wav):
+        return {"ok": False,
+                "error": "Cannot start recording: no private recording directory."}
 
     try:
         # Own the file mode before ffmpeg opens it: the microphone capture must
-        # not be world-readable for the whole recording window.
-        try:
-            fd = os.open(str(wav), os.O_CREAT | os.O_WRONLY, 0o600)
-            os.close(fd)
-        except OSError:
-            pass
+        # not be world-readable for the whole recording window. O_EXCL also
+        # means a planted symlink can never be opened through.
+        _unlink_quiet(wav)
+        fd = os.open(str(wav), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        # Record the absolute path BEFORE ffmpeg starts: stop/abort read this
+        # value and never call _voice_wav_file() again.
+        _store_recorded_voice_path(wav)
+    except Exception as e:
+        _unlink_quiet(wav)
+        _cleanup_dictation_dir(wav)
+        _clear_voice_state()
+        return {"ok": False, "error": f"Cannot start recording: {e}"}
+
+    proc = None
+    try:
         proc = subprocess.Popen(
             ["ffmpeg", "-y", "-f", "pulse", "-i", "default", "-ac", "1", "-ar", "16000", str(wav)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
-        VOICE_PID_FILE.write_text(str(proc.pid))
+        _write_private_file(VOICE_PID_FILE, str(proc.pid))
         return {"ok": True, "recording": True, "pid": proc.pid}
     except Exception as e:
+        # The recorder may have started before the PID write failed: never leave
+        # it running, and never leave its recording file behind.
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        _unlink_quiet(wav)
+        _cleanup_dictation_dir(wav)
+        _clear_voice_state()
         return {"ok": False, "error": f"Failed to start recording: {str(e)}"}
 
 def dictate_stop() -> Dict[str, Any]:
-    if not VOICE_PID_FILE.exists():
+    had_pid = VOICE_PID_FILE.exists()
+    wav = _load_recorded_voice_path()
+    if not had_pid and wav is None:
         return {"ok": False, "error": "No active recording."}
 
-    try:
-        pid = int(VOICE_PID_FILE.read_text().strip())
-        # The file is attacker-writable state: only ever signal our own ffmpeg.
-        # If it already exited (Pulse restart, device unplugged) keep going — a
-        # complete recording may still be on disk and must still transcribe.
-        if _pid_is_ffmpeg(pid):
-            os.kill(pid, 15)
-            time.sleep(0.3)
-    except Exception:
-        pass
-    finally:
-        VOICE_PID_FILE.unlink(missing_ok=True)
+    if had_pid:
+        _stop_voice_process()
+    _clear_voice_state()
 
-    wav = _voice_wav_file()
-    if not wav.exists() or wav.stat().st_size < 1000:
+    if wav is None:
         return {"ok": False, "error": "Audio capture was empty."}
 
     try:
+        try:
+            size = wav.stat().st_size if wav.exists() else 0
+        except OSError:
+            size = 0
+        if size < 1000:
+            return {"ok": False, "error": "Audio capture was empty."}
+
         try:
             os.chmod(wav, 0o600)
         except OSError:
@@ -5808,16 +5951,30 @@ def dictate_stop() -> Dict[str, Any]:
         output_lines = [l.strip() for l in res.stdout.splitlines() if l.strip()]
         text_lines = [l for l in output_lines if not l.startswith("Loading audio file") and not l.startswith("Audio format") and not l.startswith("Processing") and not re.search(r"^\d{4}-\d{2}-\d{2}T", l) and not l.startswith("whisper_")]
         transcribed = " ".join(text_lines).strip()
-        try:
-            # The audio is TRANSIENT: it does not outlive its transcript (kept
-            # only on failure, so a failed run can be retried), so the private
-            # dir holds it for seconds.
-            wav.unlink(missing_ok=True)
-        except OSError:
-            pass
         return {"ok": True, "text": transcribed}
     except Exception as e:
         return {"ok": False, "error": f"Transcription failed: {str(e)}"}
+    finally:
+        # The recording is transient on EVERY stop path: empty, failed or
+        # transcribed. A leftover wav is a bug, not a retry.
+        _unlink_quiet(wav)
+        _cleanup_dictation_dir(wav)
+
+
+def dictate_cancel() -> Dict[str, Any]:
+    """Abort the recording: stop our ffmpeg and delete the audio, no transcript."""
+    had_pid = VOICE_PID_FILE.exists()
+    wav = _load_recorded_voice_path()
+    if not had_pid and wav is None:
+        return {"ok": False, "error": "No active recording."}
+
+    if had_pid:
+        _stop_voice_process()
+    _clear_voice_state()
+    if wav is not None:
+        _unlink_quiet(wav)
+        _cleanup_dictation_dir(wav)
+    return {"ok": True, "cancelled": True}
 
 def dictate_status() -> Dict[str, Any]:
     return {"ok": True, "recording": VOICE_PID_FILE.exists()}
@@ -6733,7 +6890,9 @@ def main():
     cap_p = subparsers.add_parser("capture", help="Capture screen/window")
     cap_p.add_argument("--mode", dest="mode", default="activewindow", choices=["activewindow", "fullscreen", "region"])
 
-    subparsers.add_parser("situation-context", help="Extract visible workspace tools and desktop situation context")
+    sit_p = subparsers.add_parser("situation-context", help="Extract visible workspace tools and desktop situation context")
+    sit_p.add_argument("--request-id", dest="request_id", default=None,
+                       help="Include-request id the widget minted; echoed in the reply so a late reply cannot be adopted")
     
     logs_p = subparsers.add_parser("logs", help="Get execution logs, Hermes task trace, and raw agent outputs")
     logs_p.add_argument("--type", dest="type", default="all", choices=["all", "hermes-trace", "hermes-agent", "hermes-errors", "botty"])
@@ -6778,6 +6937,7 @@ def main():
 
     subparsers.add_parser("dictate-start", help="Start voice recording")
     subparsers.add_parser("dictate-stop", help="Stop voice recording & transcribe")
+    subparsers.add_parser("dictate-cancel", help="Abort voice recording and delete the audio")
     subparsers.add_parser("dictate-status", help="Check voice recording status")
 
     subparsers.add_parser("memories", help="List memories")
@@ -6854,7 +7014,8 @@ def main():
     elif args.command == "capture":
         print(json.dumps(capture_screen(args.mode), ensure_ascii=False))
     elif args.command == "situation-context":
-        print(json.dumps(get_targeted_situation_context(), ensure_ascii=False))
+        print(json.dumps(_situation_context_payload(getattr(args, "request_id", None)),
+                         ensure_ascii=False))
     elif args.command == "logs":
         l_type = getattr(args, 'type', 'all')
         if l_type == "hermes-trace":
@@ -6909,6 +7070,8 @@ def main():
         print(json.dumps(dictate_start(), ensure_ascii=False))
     elif args.command == "dictate-stop":
         print(json.dumps(dictate_stop(), ensure_ascii=False))
+    elif args.command == "dictate-cancel":
+        print(json.dumps(dictate_cancel(), ensure_ascii=False))
     elif args.command == "dictate-status":
         print(json.dumps(dictate_status(), ensure_ascii=False))
     elif args.command == "memories":

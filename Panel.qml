@@ -250,6 +250,14 @@ Panel {
   // BOTH to the backend, which refuses when they do not match (no re-read of
   // the desktop selection at Send; HANCORE #16527).
   property var selectionCapture: null
+  // The include request that produced selectionCapture. A reply may only be
+  // adopted when it echoes this id, and Send may only use a capture whose id is
+  // the one recorded here (HANCORE round 2: a late/failed include must never
+  // hand the next Send an earlier capture).
+  property int captureRequestSeq: 0
+  property string pendingCaptureRequestId: ""
+  property string pendingIpcRequestId: ""
+  property string stagedCaptureRequestId: ""
   // Query staged by an IPC captureAndAsk verb: it is sent by the situation
   // collector once the include-time capture has come back (so the submit carries
   // a real capture id, never a chip without one).
@@ -442,10 +450,45 @@ Panel {
     root.fetchLogs()
   }
 
-  function fetchSituationContext() {
+  function newCaptureRequestId() {
+    root.captureRequestSeq += 1
+    return "capture-" + Date.now().toString(36) + "-" + String(root.captureRequestSeq)
+  }
+
+  function captureReplyMatches(data) {
+    // No pending request or a mismatched id: this reply belongs to an earlier
+    // include (or none) and must be discarded, never adopted.
+    if (!data || !root.pendingCaptureRequestId) return false
+    return String(data.request_id || "") === String(root.pendingCaptureRequestId)
+  }
+
+  function cancelPendingCaptureRequest() {
+    // Cancelling an include invalidates BOTH its reply and any query an IPC
+    // captureAndAsk staged for it.
+    root.pendingCaptureRequestId = ""
+    root.pendingIpcRequestId = ""
+    root.pendingIpcQuery = ""
+    root.stagedCaptureRequestId = ""
+    root.selectionCapture = null
+  }
+
+  function fetchSituationContext(isIpc) {
+    // Every include is a NEW request: whatever an earlier action staged is no
+    // longer sendable. Until THIS reply arrives there is no capture for Send.
+    root.selectionCapture = null
+    root.stagedCaptureRequestId = ""
+    if (isIpc !== true) {
+      // A manual include also cancels an IPC query whose capture never came
+      // back; it must not ride this include's reply.
+      root.pendingIpcQuery = ""
+      root.pendingIpcRequestId = ""
+    }
     root.situationContextEnabled = true
     root.screenContextEnabled = false
-    situationProc.command = ["python3", root.scriptPath(), "situation-context"]
+    var rid = root.newCaptureRequestId()
+    root.pendingCaptureRequestId = rid
+    if (isIpc === true) root.pendingIpcRequestId = rid
+    situationProc.command = ["python3", root.scriptPath(), "situation-context", "--request-id", rid]
     situationProc.running = false
     situationProc.running = true
   }
@@ -530,6 +573,13 @@ Panel {
     }
     var cap = root.selectionCapture
     if (!cap || !cap.capture_id || !String(cap.text || "").length) {
+      return null
+    }
+    // The capture must be the one an include reply actually staged for the
+    // current composer. A stale object (or one whose request id was never
+    // recorded) is not this Send's capture.
+    if (!String(cap.request_id || "").length
+        || String(cap.request_id) !== String(root.stagedCaptureRequestId || "")) {
       return null
     }
     return JSON.stringify({ capture_id: String(cap.capture_id), text: String(cap.text) })
@@ -641,6 +691,7 @@ Panel {
     // approval never carries a capture, and a stale one must never ride a later
     // request): the id was minted for THIS submission.
     root.selectionCapture = null
+    root.stagedCaptureRequestId = ""
     root.fetchHistory()
     root.scrollChatToEnd()
     Qt.callLater(function() {
@@ -650,6 +701,9 @@ Panel {
   }
 
   function captureScreenNow() {
+    // A screen capture supersedes any pending situation include: its late reply
+    // must not flip the composer back to text context.
+    root.cancelPendingCaptureRequest()
     captureProc.command = ["python3", root.scriptPath(), "capture", "--mode", "activewindow"]
     captureProc.running = true
   }
@@ -1106,33 +1160,66 @@ Panel {
       waitForEnd: false
       onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(situationProc) }
       onStreamFinished: {
+        var data = null
         try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            root.situationData = data
-            root.situationContextEnabled = true
-            root.screenContextEnabled = false
-            // Include-time capture: whatever the backend read RIGHT NOW is what
-            // the user chose to include. The stamped id travels with the composer
-            // state and the submit hands the captured value back — Send never
-            // re-reads the selection (HANCORE #16527).
-            if (data.selection && data.selection.length > 0 && data.selection_capture && data.selection_capture.capture_id) {
-              root.selectionCapture = {
-                capture_id: String(data.selection_capture.capture_id),
-                text: String(data.selection_capture.text || data.selection)
-              }
-            } else {
-              root.selectionCapture = null
-            }
-            // An IPC captureAndAsk staged a query: now that the include-time
-            // capture exists, send it the ordinary way (composer flag on).
-            if (root.pendingIpcQuery.length > 0) {
-              var q = root.pendingIpcQuery
-              root.pendingIpcQuery = ""
-              root.sendQuery(q, "", false, true)
-            }
+          data = JSON.parse(text || "{}")
+        } catch (e) {
+          data = null
+        }
+        // Request binding: only the reply for the include request that is
+        // pending NOW may be adopted. A reply for request A arriving after B
+        // started is discarded whole (never promoted to the current composer).
+        if (!root.captureReplyMatches(data)) return
+        var rid = String(root.pendingCaptureRequestId)
+        root.pendingCaptureRequestId = ""
+        if (!data.ok) {
+          // A failed include clears the staged capture and any IPC query bound
+          // to it: the next Send is refused, never given an earlier capture.
+          root.selectionCapture = null
+          root.stagedCaptureRequestId = ""
+          root.situationData = null
+          root.screenContextEnabled = false
+          root.pendingIpcQuery = ""
+          root.pendingIpcRequestId = ""
+          var refusal = "Desktop Context not captured: the include request failed. Select the text and click Include again."
+          root.rawStatus.last_error = refusal
+          root.rawStatus.state = "error"
+          root.rawStatus.headline = "Desktop Context failed"
+          root.showToast(refusal, true)
+          refuseProc.command = ["python3", root.scriptPath(), "local-refusal", "--message", refusal]
+          refuseProc.running = false
+          refuseProc.running = true
+          return
+        }
+        root.situationData = data
+        root.situationContextEnabled = true
+        root.screenContextEnabled = false
+        // Include-time capture: whatever the backend read RIGHT NOW is what
+        // the user chose to include. The stamped id travels with the composer
+        // state and the submit hands the captured value back — Send never
+        // re-reads the selection (HANCORE #16527).
+        if (data.selection && data.selection.length > 0 && data.selection_capture && data.selection_capture.capture_id) {
+          root.selectionCapture = {
+            capture_id: String(data.selection_capture.capture_id),
+            text: String(data.selection_capture.text || data.selection),
+            request_id: rid
           }
-        } catch (e) {}
+          root.stagedCaptureRequestId = rid
+        } else {
+          root.selectionCapture = null
+          root.stagedCaptureRequestId = ""
+        }
+        // An IPC captureAndAsk staged a query: send it only when THIS reply is
+        // the request that staged it; otherwise it is dropped, not reused.
+        if (root.pendingIpcQuery.length > 0 && root.pendingIpcRequestId === rid) {
+          var q = root.pendingIpcQuery
+          root.pendingIpcQuery = ""
+          root.pendingIpcRequestId = ""
+          root.sendQuery(q, "", false, true)
+        } else if (root.pendingIpcQuery.length > 0) {
+          root.pendingIpcQuery = ""
+          root.pendingIpcRequestId = ""
+        }
       }
     }
   }
@@ -1383,10 +1470,20 @@ Panel {
       waitForEnd: false
       onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(dictateStartProc) }
       onStreamFinished: {
+        var data = null
         try {
-          var data = JSON.parse(text || "{}")
-          root.isRecordingVoice = Boolean(data && data.ok && data.recording)
-        } catch (e) {}
+          data = JSON.parse(text || "{}")
+        } catch (e) {
+          data = null
+        }
+        if (!data || !data.ok || !data.recording) {
+          root.isRecordingVoice = false
+          var msg = (data && data.error) || "Could not start voice recording."
+          root.rawStatus.last_error = msg
+          root.showToast(msg, true)
+          return
+        }
+        root.isRecordingVoice = true
       }
     }
   }
@@ -1602,13 +1699,14 @@ Panel {
       root.open()
       focusTimer.start()
       root.pendingIpcQuery = String(query || "")
-      root.fetchSituationContext()
+      root.fetchSituationContext(true)
     }
     function situationContext(): void {
       root.currentView = "chat"
       if (root.opened && root.situationContextEnabled) {
         root.situationContextEnabled = false
         root.situationData = null
+        root.cancelPendingCaptureRequest()
         root.selectionCapture = null
       } else {
         root.fetchSituationContext()
@@ -1654,13 +1752,14 @@ Panel {
       if (!root.opened) root.toggle()
       focusTimer.start()
       root.pendingIpcQuery = String(query || "")
-      root.fetchSituationContext()
+      root.fetchSituationContext(true)
     }
     function situationContext(): void {
       root.currentView = "chat"
       if (root.opened && root.situationContextEnabled) {
         root.situationContextEnabled = false
         root.situationData = null
+        root.cancelPendingCaptureRequest()
         root.selectionCapture = null
       } else {
         root.fetchSituationContext()
@@ -1711,6 +1810,7 @@ Panel {
         if (root.opened && root.situationContextEnabled) {
           root.situationContextEnabled = false
           root.situationData = null
+          root.cancelPendingCaptureRequest()
           root.selectionCapture = null
         } else {
           root.fetchSituationContext()
@@ -1751,6 +1851,7 @@ Panel {
         if (root.opened && root.situationContextEnabled) {
           root.situationContextEnabled = false
           root.situationData = null
+          root.cancelPendingCaptureRequest()
           root.selectionCapture = null
         } else {
           root.fetchSituationContext()
@@ -3389,6 +3490,7 @@ Panel {
                   root.situationContextEnabled = false
                   root.lastCaptureInfo = null
                   root.situationData = null
+                  root.cancelPendingCaptureRequest()
                   root.selectionCapture = null
                 }
               }
@@ -3436,6 +3538,7 @@ Panel {
                   } else {
                     root.situationContextEnabled = false
                     root.situationData = null
+                    root.cancelPendingCaptureRequest()
                     root.selectionCapture = null
                   }
                 }

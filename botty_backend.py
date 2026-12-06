@@ -36,8 +36,23 @@ from typing import Dict, Any, List, Optional, Tuple
 
 # Base paths
 BOTTY_DATA_DIR = Path.home() / ".local" / "share" / "botty"
-BOTTY_DATA_DIR.mkdir(parents=True, exist_ok=True)
-os.chmod(BOTTY_DATA_DIR, 0o700)
+
+
+def _ensure_dir(path: Path, mode: int = 0o700) -> None:
+    """Create a state dir if possible; import must never crash on a read-only
+    or uncreatable HOME (a bare runner imports this module for its tests —
+    eight module-level load errors there read as a real failure). Paths are
+    re-ensured lazily by every writer; a host that cannot create them fails at
+    the write with a clear OSError instead of at import with a confusing one.
+    """
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+_ensure_dir(BOTTY_DATA_DIR)
 
 CONFIG_FILE = BOTTY_DATA_DIR / "config.json"
 STATUS_FILE = BOTTY_DATA_DIR / "status.json"
@@ -324,19 +339,40 @@ VOICE_PID_FILE = BOTTY_DATA_DIR / "voice_record.pid"
 def _voice_wav_file() -> Path:
     """Where dictation audio lives.
 
-    Never a fixed name in world-writable /tmp: the recording is the user's voice,
-    a predictable path there is readable by other users, and `ffmpeg -y` would
-    follow a symlink planted at it. XDG_RUNTIME_DIR is per-user 0700 and dies at
-    logout; the profile dir (0700) is the fallback.
+    Never a fixed name in a world-writable directory: the recording is the
+    user's voice, a predictable path in /tmp is readable by other users, and
+    `ffmpeg -y` would follow a symlink planted at it.
+
+    Order: XDG_RUNTIME_DIR (per-user 0700, tmpfs, dies at logout) first; the
+    per-user profile dir (0700) second; and when neither can be created — a
+    read-only or missing HOME with no runtime dir — a PRIVATE temp directory
+    from tempfile.mkdtemp(prefix="botty-dictation-"): mode 0700 with an
+    unpredictable name, so the recording is never written into a shared or
+    world-writable directory and a planted symlink cannot pre-exist the name.
+    The recording is TRANSIENT: it is deleted right after transcription
+    (dictate_stop removes the wav once it has been read), so the private temp
+    dir holds the file for seconds, never across sessions.
     """
-    root = Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR") else BOTTY_DATA_DIR
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        root = Path(xdg)
+    else:
+        root = BOTTY_DATA_DIR
     d = root / "botty-dictation"
     try:
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
+        return d / "dictation.wav"
     except OSError:
-        return root / "dictation.wav"
-    return d / "dictation.wav"
+        pass
+    # Last resort: a private 0700 temp dir. mkdtemp guarantees both the mode
+    # and that the name did not exist before (no symlink can be planted).
+    try:
+        return Path(tempfile.mkdtemp(prefix="botty-dictation-")) / "dictation.wav"
+    except OSError:
+        # Nothing private is creatable at all: refuse the recording rather than
+        # write the user's voice into a world-readable place.
+        raise RuntimeError("no private directory available for dictation audio")
 
 
 def _pid_is_ffmpeg(pid: int) -> bool:
@@ -349,8 +385,7 @@ def _pid_is_ffmpeg(pid: int) -> bool:
         return False
     return comm.startswith("ffmpeg")
 SCREENSHOT_DIR = BOTTY_DATA_DIR / "captures"
-SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
-os.chmod(SCREENSHOT_DIR, 0o700)
+_ensure_dir(SCREENSHOT_DIR)
 MAX_CAPTURES = 20  # newest screen/clipboard PNGs kept in captures/
 # Resource ceilings for clipboard/archives (HANCORE 1.0.10 review gates). A
 # clipboard offer is attacker-influencable: never buffer it whole just to
@@ -395,8 +430,19 @@ HERMES_PROFILE_MODEL_CACHE = HERMES_BOTTY_DIR / "provider_models_cache.json"
 # is loaded as a Hermes agent instruction. The user can manually install
 # approved content by copying from here to HERMES_MEMORY_DIR / HERMES_SKILLS_DIR.
 APPROVED_STAGING_DIR = BOTTY_DATA_DIR / "approved_proposals"
-APPROVED_STAGING_DIR.mkdir(parents=True, exist_ok=True)
-os.chmod(APPROVED_STAGING_DIR, 0o700)
+_ensure_dir(APPROVED_STAGING_DIR)
+
+# Selection-capture ledger: ONE 0600 file per capture id under this directory.
+# The ledger MUST live here — in a file, not in module state — because Include
+# and Send are two separate processes (`situation-context` and `ask` are spawned
+# independently by the widget), so any in-process dict is gone before the
+# submit path can consume it. _selection_capture_root() prefers XDG_RUNTIME_DIR
+# (per-user tmpfs, cleared at logout) and falls back to this dir, where captured
+# screen text touches disk briefly — a privacy step down the README notes.
+# Files are single-use (unlinked before the read completes) and expire after
+# _SELECTION_CAPTURE_TTL_S.
+SELECTION_CAPTURE_DIR = BOTTY_DATA_DIR / "selection_captures"
+_ensure_dir(SELECTION_CAPTURE_DIR)
 
 DEFAULT_AUTO_COMPACT_THRESHOLD = 14
 DEFAULT_COMPACT_PRESERVE_TAIL = 4
@@ -1058,6 +1104,66 @@ def _text_from_args(args) -> str:
     return text
 
 
+def read_framed_stdin_with_snapshot(
+        terminator: str, mid_term: Optional[str] = None,
+        max_chars: int = QUERY_STDIN_MAX_CHARS) -> Tuple[str, Optional[str]]:
+    """Read a framed payload that MAY carry a mid-terminated second part.
+
+    The widget sends: the query line(s), a random mid-token line, the Desktop
+    Context snapshot (one JSON line), then the terminator line. Both tokens are
+    random per frame and travel in argv, so no payload line can collide with
+    them (same argument as the terminator itself). With no mid token in the
+    frame the query is the whole payload and the second part is None — that is
+    what a plain CLI caller sends.
+
+    This is what keeps the snapshot out of `argv` too: it names the text the
+    user reviewed, and on a host without hidepid any local process can read
+    another process's command line.
+    """
+    term = str(terminator or "")
+    if not term or len(term) < 8:
+        raise ValueError("stdin terminator too short")
+    mid = str(mid_term or "")
+    if mid and (len(mid) < 8 or mid == term):
+        raise ValueError("stdin mid terminator too short or duplicate")
+    out: List[str] = []
+    snap: List[str] = []
+    in_snap = False
+    total = 0
+    saw_term = False
+    saw_mid = False
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
+    # Chunked read: iterating sys.stdin buffers a whole line first, so a payload with
+    # no newline was materialised in full before the cap could fire.
+    while True:
+        chunk = stream.readline(max_chars + 1 - max(total, 0))
+        if not chunk:
+            break
+        if isinstance(chunk, bytes):
+            chunk = chunk.decode("utf-8", "replace")
+        line = chunk.rstrip("\n")
+        if line == term:
+            saw_term = True
+            break
+        if mid and not in_snap and line == mid:
+            saw_mid = True
+            in_snap = True
+            continue
+        (snap if in_snap else out).append(chunk)
+        total += len(chunk)
+        if total > max_chars:
+            raise ValueError(f"stdin payload exceeds {max_chars} chars")
+    if not saw_term:
+        # A missing terminator means the two sides disagree: refuse rather than
+        # run a prompt that may be truncated or padded by whatever came next.
+        raise ValueError("stdin payload was not terminated")
+    if mid and not saw_mid:
+        # The argv promised a snapshot the frame never opened: a framing
+        # disagreement, so refuse instead of guessing which part is the query.
+        raise ValueError("stdin snapshot frame was not opened")
+    return "".join(out), ("".join(snap) if saw_mid else None)
+
+
 def read_framed_stdin(terminator: str, max_chars: int = QUERY_STDIN_MAX_CHARS) -> str:
     """Read the prompt from stdin up to a terminator LINE.
 
@@ -1070,33 +1176,8 @@ def read_framed_stdin(terminator: str, max_chars: int = QUERY_STDIN_MAX_CHARS) -
     local process can read another process's command line, so the payload must
     never be an argument.
     """
-    term = str(terminator or "")
-    if not term or len(term) < 8:
-        raise ValueError("stdin terminator too short")
-    out = []
-    total = 0
-    saw_term = False
-    stream = getattr(sys.stdin, "buffer", sys.stdin)
-    # Chunked read: iterating sys.stdin buffers a whole line first, so a payload with
-    # no newline was materialised in full before the cap could fire.
-    while True:
-        chunk = stream.readline(max_chars + 1 - max(total, 0))
-        if not chunk:
-            break
-        if isinstance(chunk, bytes):
-            chunk = chunk.decode("utf-8", "replace")
-        if chunk.rstrip("\n") == term:
-            saw_term = True
-            break
-        out.append(chunk)
-        total += len(chunk)
-        if total > max_chars:
-            raise ValueError(f"stdin payload exceeds {max_chars} chars")
-    if not saw_term:
-        # A missing terminator means the two sides disagree: refuse rather than
-        # run a prompt that may be truncated or padded by whatever came next.
-        raise ValueError("stdin payload was not terminated")
-    return "".join(out)
+    payload, _snap = read_framed_stdin_with_snapshot(terminator, None, max_chars)
+    return payload
 
 
 def cap_text(text: str, max_chars: int) -> str:
@@ -2929,8 +3010,309 @@ def _read_primary_selection(max_chars: int = MAX_SELECTION_CHARS) -> str:
         return ""
 
 
-def get_targeted_situation_context() -> Dict[str, Any]:
-    """Derives visible tools & environment on the active workspace in <10ms without taking a screenshot."""
+def _resolve_submit_selection(
+        snapshot_arg: Optional[str]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Bind the submitted Desktop Context to the capture the user reviewed.
+
+    The widget sends, over stdin, the snapshot JSON it staged when the user chose
+    to include the selection; its `capture_id` names THAT read. Returns
+    (snapshot, "") when the payload is present and well-formed, and
+    (None, refusal) when the request must be refused. Refusal texts are FIXED
+    (never interpolated with screen content). The refusal is always shown to
+    the user — the request is never "fixed up" by reading the current selection
+    again.
+
+    The ledger is FILE-BACKED (one 0600 file per id, consumed on read, TTL-
+    pruned on both paths): Include and Send are separate processes, so an
+    in-memory ledger would refuse every real widget flow. No code path here
+    reads the primary selection: the submit path must never re-read the desktop
+    (that is the HANCORE #16527 finding).
+
+    NOTE on what the capture proves: the id attests that THIS backend minted a
+    capture over this text — nothing more. Any local process that can drive the
+    backend's stdin can mint a capture over whatever is highlighted, and any
+    process that can write the ledger dir can forge one; stdin peers are fully
+    trusted by this design. The id is transport integrity, not proof of review.
+    """
+    if snapshot_arg is None or not str(snapshot_arg).strip():
+        return None, ("Desktop Context not sent: no highlighted text is staged. "
+                      "Select the text and click Include again, then send.")
+    try:
+        snap = json.loads(snapshot_arg)
+    except Exception:
+        return None, "Desktop Context refused: the selection snapshot did not arrive intact."
+    if not isinstance(snap, dict):
+        return None, "Desktop Context refused: the selection snapshot did not arrive intact."
+    # Order is deliberate: id FORMAT -> text -> ledger pop. The pop is the
+    # consume, so it runs LAST: a text-less submit must not burn the capture,
+    # and a malformed body must leave the file in place for the retry.
+    cid = snap.get("capture_id")
+    if not isinstance(cid, str) or not _SELECTION_CAPTURE_ID_RE.match(cid):
+        return None, "Desktop Context refused: the selection snapshot has no valid capture id."
+    text = snap.get("text")
+    if not isinstance(text, str) or not _capture_text_within_cap(text):
+        return None, "Desktop Context refused: the composer shows no captured text to send."
+    # The id travels with the composer state; the widget re-sends the SAME id it
+    # staged. Any other id means the payload is not the capture the user saw
+    # (an earlier one, or one minted by nobody) — refuse, never substitute.
+    staged = _pop_selection_capture(cid)
+    if staged is None:
+        # Name the ledger location that was searched: on a host where
+        # XDG_RUNTIME_DIR is absent and the fallback store is used, this is the
+        # difference between a debuggable refusal and a "sometimes Send
+        # refuses" report. The path is a Botty state dir, not screen content —
+        # it is not user data and never interpolated with the selection.
+        return None, ("Desktop Context refused: capture already used, expired, or not "
+                      f"found (looked in {_selection_capture_root()}). "
+                      "Include the highlighted text again.")
+    if staged.get("text") != text:
+        return None, "Desktop Context refused: capture mismatch."
+    return {"capture_id": cid, "text": text}, ""
+
+
+def _mint_selection_capture_id() -> str:
+    """Fresh random id, stamped at capture time and bound to the request.
+
+    CSPRNG, never a counter, never derived from content or time: the id is what
+    the submit path validates the payload against, so a predictable id would
+    let a forged snapshot pass as a reviewed capture.
+    """
+    return secrets.token_hex(16)
+
+
+# A submitted selection snapshot must name a capture id this backend minted
+# (see _mint_selection_capture_id): 32 random bytes, hex.
+_SELECTION_CAPTURE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+# A capture is a review-now-send-now contract: past the TTL it is refused with
+# a fixed message (never interpolated with screen content) and pruned.
+_SELECTION_CAPTURE_TTL_S = 120
+# A few live captures is all a working widget needs; a stuck widget looping
+# Include must not be able to fill the directory.
+_MAX_LIVE_SELECTION_CAPTURES = 8
+# Bound the persisted text at BOTH write and read: the snapshot rides the stdin
+# frame (already capped at QUERY_STDIN_MAX_CHARS) and a capture past the cap is
+# refused whole rather than truncated (a truncated selection is not what the
+# user reviewed).
+_MAX_SELECTION_CAPTURE_TEXT = QUERY_STDIN_MAX_CHARS
+
+
+def _selection_capture_root() -> Path:
+    """Where the ledger lives: XDG_RUNTIME_DIR first, data dir as fallback.
+
+    XDG_RUNTIME_DIR is per-user 0700 tmpfs cleared at logout, so captured screen
+    text normally never outlives the session on disk. The fallback touches the
+    data dir (a privacy step down, noted in the README); the choice is made
+    once, here, for both the mint and the consume path.
+    """
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        return Path(xdg) / "meviusisback.botty" / "selection_captures"
+    return SELECTION_CAPTURE_DIR
+
+
+def _capture_file_path(cid: str) -> Path:
+    """Ledger file name for an id: the validated id + '.json', nothing else.
+
+    The caller must have matched _SELECTION_CAPTURE_ID_RE already; the check is
+    repeated here so no unvalidated string can ever become a path component.
+    """
+    if not _SELECTION_CAPTURE_ID_RE.match(cid):
+        raise ValueError("invalid capture id")
+    return _selection_capture_root() / f"{cid}.json"
+
+
+def _check_capture_dir(dir_path: Path) -> bool:
+    """The ledger dir must be ours, 0700, and not a symlink chain."""
+    try:
+        st = dir_path.lstat()
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        if st.st_uid != os.getuid():
+            return False
+        if st.st_mode & 0o777 != 0o700:
+            os.chmod(dir_path, 0o700)
+        return True
+    except OSError:
+        return False
+
+
+def _prune_selection_captures() -> None:
+    """Drop ledger files past the TTL and cap the live count.
+
+    Runs on both ledger paths (mint and consume). Failures are silent — pruning
+    must never break a capture or a submit.
+    """
+    try:
+        root = _selection_capture_root()
+        root.mkdir(parents=True, exist_ok=True)
+        if not _check_capture_dir(root):
+            return
+        now = time.time()
+        files = []
+        for f in root.glob("*.json"):
+            try:
+                age = now - f.stat().st_mtime
+                if age > _SELECTION_CAPTURE_TTL_S:
+                    f.unlink(missing_ok=True)
+                else:
+                    files.append((f.stat().st_mtime, f))
+            except OSError:
+                continue
+        # Cap live captures: newest survive, oldest are consumed-by-time.
+        if len(files) > _MAX_LIVE_SELECTION_CAPTURES:
+            files.sort(reverse=True)
+            for _, f in files[_MAX_LIVE_SELECTION_CAPTURES:]:
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _store_selection_capture(cid: str, text: str) -> bool:
+    """Persist one capture for the cross-process submit to consume.
+
+    Per the capture-store spec: dir 0700 user-owned, file created
+    O_CREAT|O_EXCL|O_NOFOLLOW at 0600 holding {id, sha256(text), text, created},
+    fsync'd before the name is returned. Never through an existing path, never
+    a reused id. Returns False when the capture could not be stored.
+
+    A False return is NOT silent: a one-line stderr note says the capture could
+    not be persisted (and which location was attempted) — otherwise the include
+    flow hands the widget a capture whose file does not exist, and the user
+    later reads "capture already used, expired, or not found" for what was a
+    storage failure. That debugging session is what the stderr line prevents.
+    """
+    _prune_selection_captures()
+    path = _capture_file_path(cid)
+    try:
+        root = path.parent
+        root.mkdir(parents=True, exist_ok=True)
+        if not _check_capture_dir(root):
+            print(f"botty: could not persist the selection capture: ledger dir "
+                  f"{root} is not a private user-owned directory",
+                  file=sys.stderr)
+            return False
+        payload = json.dumps({
+            "capture_id": cid,
+            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "text": text,
+            "created": time.time(),
+        })
+        # O_EXCL: the id is single-use by construction — an existing file means
+        # a collision or a replay of the mint, and either way we do not write.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, payload.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return True
+    except FileExistsError as e:
+        # Distinguish a real id collision from the ledger path itself being a
+        # non-directory (mkdir of a path that is a file raises this too).
+        if path.parent.is_file():
+            print(f"botty: could not persist the selection capture: ledger "
+                  f"location {path.parent} is a file, not a directory",
+                  file=sys.stderr)
+        else:
+            print(f"botty: could not persist the selection capture {cid[:8]}…: "
+                  "an entry with that id already exists", file=sys.stderr)
+        return False
+    except OSError as e:
+        print(f"botty: could not persist the selection capture at {path}: {e}",
+              file=sys.stderr)
+        return False
+
+
+def _pop_selection_capture(cid: str) -> Optional[Dict[str, Any]]:
+    """Consume a capture EXACTLY once: unlink the name, then read the fd.
+
+    Spec order: open O_RDONLY|O_NOFOLLOW, fstat (regular file, our uid, 0600,
+    nlink==1, within the TTL), unlink immediately, read from the held
+    descriptor. Unlinking before the read is what makes the consume atomic
+    across processes: a second Send fails at open (the name is gone) and
+    nothing can swap the file between check and read. A read-then-unlink order
+    would let two concurrent Sends both succeed.
+
+    The TTL is enforced HERE (fstat mtime vs _SELECTION_CAPTURE_TTL_S), not
+    only in the prune: an old-but-unpruned capture is refused and unlinked on
+    the consume attempt itself. The prune on this path additionally bounds
+    growth from captures minted but never sent.
+    """
+    _prune_selection_captures()
+    try:
+        path = _capture_file_path(cid)
+    except ValueError:
+        return None
+    try:
+        # lstat FIRST: a FIFO would block on open() waiting for a writer, so it
+        # is refused before the open (a regular file is unaffected).
+        st0 = path.lstat()
+        if not stat.S_ISREG(st0.st_mode):
+            return None
+        # O_NONBLOCK: a FIFO swapped in after the lstat would otherwise block
+        # on open; the fstat gate below refuses everything not regular/0600.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.getuid()
+                or stat.S_IMODE(st.st_mode) != 0o600
+                or st.st_nlink != 1):
+            return None
+        # TTL enforced HERE, on the consume path (not just the prune): a capture
+        # created at T must not stay consumable hours later with no Include in
+        # between. The fstat mtime is the authoritative stamp — a hostable clock
+        # skew between write and read still measures the file's own age.
+        if time.time() - st.st_mtime > _SELECTION_CAPTURE_TTL_S:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return None
+        # The name is consumed NOW: from here the capture is spendable once.
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raw = os.read(fd, _MAX_SELECTION_CAPTURE_TEXT * 4 + 4096).decode("utf-8", "replace")
+    finally:
+        os.close(fd)
+    try:
+        cap = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(cap, dict):
+        return None
+    # The stored id must equal the requested id and the text must match the
+    # stored hash: this is what BINDS the id to the text, not just labels it.
+    if (cap.get("capture_id") != cid
+            or not isinstance(cap.get("text"), str)
+            or cap.get("sha256") != hashlib.sha256(cap["text"].encode("utf-8")).hexdigest()):
+        return None
+    return cap
+
+
+def _capture_text_within_cap(text: str) -> bool:
+    return 0 < len(text) <= _MAX_SELECTION_CAPTURE_TEXT
+
+
+def get_targeted_situation_context(capture_selection: bool = True,
+                                   capture_id: Optional[str] = None) -> Dict[str, Any]:
+    """Derives visible tools & environment on the active workspace in <10ms without taking a screenshot.
+
+    This is the ONLY place the primary selection is read, and it runs when the
+    user chooses to include the selection — not at Send. The text read here is
+    stamped with a fresh capture id and returned to the widget, which hands the
+    captured value (and that id) back through the submit path. With
+    capture_selection=False the desktop selection is not read at all.
+    """
     start_t = time.perf_counter()
     active_win = hypr_ipc_query("j/activewindow") or {}
     active_ws = hypr_ipc_query("j/activeworkspace") or {}
@@ -3039,12 +3421,17 @@ def get_targeted_situation_context() -> Dict[str, Any]:
             
         tools_list.append(tool_info)
 
-    # Active selection (mouse highlight)
-    selection = _read_primary_selection()
+    # Active selection (mouse highlight): read HERE, at include time, and stamped
+    # with a fresh capture id. The submit path consumes the captured value and
+    # never re-reads the desktop selection (HANCORE #16527). With
+    # capture_selection=False (status calls) the desktop is not read at all.
+    selection = ""
+    if capture_selection:
+        selection = _read_primary_selection()
 
     elapsed_ms = int((time.perf_counter() - start_t) * 1000)
 
-    return {
+    out = {
         "ok": True,
         "active_workspace": ws_id,
         "active_app": primary_app,
@@ -3056,6 +3443,24 @@ def get_targeted_situation_context() -> Dict[str, Any]:
         "elapsed_ms": elapsed_ms,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
     }
+    if capture_selection:
+        cid = capture_id or _mint_selection_capture_id()
+        out["selection_capture"] = {
+            "capture_id": cid,
+            "text": selection,
+        }
+        # Say which ledger location is in force (XDG_RUNTIME_DIR primary,
+        # data-dir fallback): visible in the situation-context payload instead
+        # of a silent whichever-exists pick.
+        out["capture_store"] = str(_selection_capture_root())
+        # File-backed ledger: the widget's Send is a DIFFERENT process, so the
+        # capture must live on disk (0600, O_EXCL, hash-bound, TTL-pruned,
+        # single-use) for the submit path to consume. A module-level dict is
+        # gone by then. A capture past the text cap is refused whole at submit
+        # (never truncated), so a truncated store write is impossible here too.
+        if _capture_text_within_cap(selection):
+            _store_selection_capture(cid, selection)
+    return out
 
 # Untrusted-data fence text, shared by every prompt builder that interpolates
 # content the model did not originate (screen, clipboard, window titles, files).
@@ -3149,7 +3554,12 @@ def format_situation_prompt(ctx: Dict[str, Any]) -> str:
 
     selection = _untrusted_inline(ctx.get("selection", ""), 1000)
     if selection:
-        lines.append(f"- Active Mouse Highlighted Text: \"{selection}\"")
+        # No capture id here: it is a nonce that means nothing to the model, and
+        # once echoed into a prompt it would be a value the model could replay.
+        # The provenance line says what matters — the text was captured when the
+        # user chose to include it, not read again at Send.
+        lines.append("- Active Mouse Highlighted Text (captured at include time): "
+                     f"\"{selection}\"")
         
     lines.append("[END CONTEXT]")
     return "\n".join(lines)
@@ -4096,7 +4506,7 @@ def add_history_message(role: str, content: str, attachments: Optional[List[Dict
     _bump_history_rev(history)
     save_json_file(HISTORY_FILE, history)
 
-def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[str] = None, screen_context: bool = False, situation_context: bool = False, model: Optional[str] = None, provider: Optional[str] = None, bypass_sandbox: bool = False, approve_id: Optional[str] = None, deny_id: Optional[str] = None) -> Dict[str, Any]:
+def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[str] = None, screen_context: bool = False, situation_context: bool = False, model: Optional[str] = None, provider: Optional[str] = None, bypass_sandbox: bool = False, approve_id: Optional[str] = None, deny_id: Optional[str] = None, selection_snapshot: Optional[str] = None) -> Dict[str, Any]:
     if not query.strip() and not image_path and not file_path and not screen_context and not situation_context:
         return _ask_refused("Nothing to send: the message is empty and no attachment, "
                             "image or screen context was provided.")
@@ -4165,9 +4575,18 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     attached_file_info: Optional[Dict[str, Any]] = None
 
     if situation_context:
-        sit = get_targeted_situation_context()
-        if sit.get("ok"):
-            situation_data = sit
+        # HANCORE #16527: the submitted snapshot IS the highlighted text the user
+        # reviewed when they chose to include it. It arrives over stdin, bound to
+        # a capture id; a missing id means the composer staged no selection, and
+        # a mismatched id means the payload is not the reviewed one. Either way
+        # the request is refused — re-reading the primary selection here (the old
+        # behaviour) could hand the model a selection the user never saw, or one
+        # that changed between Include and Send.
+        submit_snapshot, selection_guard_refusal = _resolve_submit_selection(selection_snapshot)
+        if selection_guard_refusal:
+            _release_ask_lock()
+            return _ask_refused(selection_guard_refusal)
+        submit_selection = (submit_snapshot or {}).get("text") or ""
 
     if screen_context:
         cap = capture_screen(mode="activewindow")
@@ -4196,6 +4615,29 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
             "visible_tools_count": len(situation_data.get("visible_tools", [])),
             "is_screen_capture": False
         })
+
+    # The prompt block, built from a fresh situation envelope + the reviewed
+    # capture: no second read of the desktop selection anywhere in the submit
+    # path. The capture id is TRANSPORT — it never enters the prompt and never
+    # a durable record (history.json is the one place screen text persists for
+    # the user to read back, and it must not grow a second copy with a
+    # different lifetime) — so it is deliberately not kept on the envelope.
+    situation_for_prompt: Optional[Dict[str, Any]] = None
+    if situation_context:
+        sit = get_targeted_situation_context(capture_selection=False)
+        if sit.get("ok"):
+            sit["selection"] = submit_selection
+            situation_for_prompt = sit
+        elif submit_selection:
+            # The reviewed capture survives an envelope failure — but only the
+            # capture: the envelope is never allowed to mint selection text.
+            situation_for_prompt = {
+                "ok": True,
+                "selection": submit_selection,
+                "visible_tools": [],
+                "active_app": "Desktop",
+                "active_title": "",
+            }
 
     if target_image and os.path.exists(target_image):
         win_title = ""
@@ -4258,8 +4700,8 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     # slot was claimed (a refused bypass must not leave the slot held). Raw context
     # sources are skipped entirely on the bypass run.
 
-    if situation_data and not bypass_sandbox:
-        sit_prompt = format_situation_prompt(situation_data)
+    if situation_for_prompt and not bypass_sandbox:
+        sit_prompt = format_situation_prompt(situation_for_prompt)
         if sit_prompt:
             # format_situation_prompt() carries UNTRUSTED_NOTE inside the block;
             # appending it here again put a second warning after [END CONTEXT].
@@ -4322,7 +4764,7 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
         # send a fixed sentence, but the backend cannot rely on its caller.
         user_query = ""
     else:
-        user_query = query.strip() if query.strip() else ("Analyze the attached file." if attached_file_info else ("Analyze the current desktop situation and active tools." if situation_data else "Analyze the attached screenshot context."))
+        user_query = query.strip() if query.strip() else ("Analyze the attached file." if attached_file_info else ("Analyze the current desktop situation and active tools." if situation_for_prompt else "Analyze the attached screenshot context."))
         prompt_parts.append(user_query)
     final_prompt = "\n".join(prompt_parts)
 
@@ -4755,7 +5197,8 @@ def ask(query: str, image_path: Optional[str] = None, file_path: Optional[str] =
         screen_context: bool = False, situation_context: bool = False,
         model: Optional[str] = None, provider: Optional[str] = None,
         bypass_sandbox: bool = False, approve_id: Optional[str] = None,
-        deny_id: Optional[str] = None) -> Dict[str, Any]:
+        deny_id: Optional[str] = None,
+        selection_snapshot: Optional[str] = None) -> Dict[str, Any]:
     """Entry point guard: an exception must not leave the ask slot claimed.
 
     Prompt assembly (status write, query file, chmod, history) runs while the
@@ -4774,7 +5217,7 @@ def ask(query: str, image_path: Optional[str] = None, file_path: Optional[str] =
     args = (query, image_path, file_path, screen_context, situation_context,
             model, provider, bypass_sandbox, approve_id, deny_id)
     try:
-        return _ask_body(*args)
+        return _ask_body(*args, selection_snapshot=selection_snapshot)
     except Exception as exc:  # noqa: BLE001 - deliberate catch-all at the boundary
         detail = f"{type(exc).__name__}: {exc}"
         # W6: without the stack this is visible but undiagnosable.
@@ -5366,8 +5809,9 @@ def dictate_stop() -> Dict[str, Any]:
         text_lines = [l for l in output_lines if not l.startswith("Loading audio file") and not l.startswith("Audio format") and not l.startswith("Processing") and not re.search(r"^\d{4}-\d{2}-\d{2}T", l) and not l.startswith("whisper_")]
         transcribed = " ".join(text_lines).strip()
         try:
-            # The audio does not outlive its transcript (kept only on failure, so
-            # a failed run can be retried).
+            # The audio is TRANSIENT: it does not outlive its transcript (kept
+            # only on failure, so a failed run can be retried), so the private
+            # dir holds it for seconds.
             wav.unlink(missing_ok=True)
         except OSError:
             pass
@@ -6271,7 +6715,7 @@ def main():
     ask_p.add_argument("--image", dest="image", default=None, help="Path to image/media file")
     ask_p.add_argument("--file", dest="file", default=None, help="Path to any file/code/document")
     ask_p.add_argument("--screen", dest="screen", action="store_true", help="Capture and include screen screenshot context")
-    ask_p.add_argument("--situation", dest="situation", action="store_true", help="Include targeted desktop & tool situation context")
+    ask_p.add_argument("--situation", dest="situation", action="store_true", help="Include the Desktop Context the widget staged at include time (widget callers only: the highlighted text must have been captured via `situation-context`, and its snapshot must ride the stdin frame; a bare CLI `ask --situation` without that snapshot is refused — the selection is never re-read at Send)")
     ask_p.add_argument("--model", dest="model", default=None, help="Model override")
     ask_p.add_argument("--provider", dest="provider", default=None, help="Provider override")
     ask_p.add_argument("--bypass-sandbox", dest="bypass_sandbox", action="store_true", help="Bypass write sandboxing for this request")
@@ -6279,6 +6723,7 @@ def main():
     ask_p.add_argument("--deny-id", dest="deny_id", default=None, help="Id of the sandbox permission proposal the user refused: it is retired so the same card cannot be approved later")
     ask_p.add_argument("--query-stdin", dest="query_stdin", action="store_true", help="Read the prompt from stdin (keeps it out of argv)")
     ask_p.add_argument("--stdin-end", dest="stdin_end", default=None, help="Terminator line for --query-stdin")
+    ask_p.add_argument("--stdin-snap", dest="stdin_snap", default=None, help="Mid-terminator line starting the selection-snapshot frame inside --query-stdin (widget callers only)")
 
     inspect_p = subparsers.add_parser("inspect-file", help="Inspect file metadata")
     inspect_p.add_argument("path", help="Path to file")
@@ -6313,6 +6758,8 @@ def main():
 
     subparsers.add_parser("history", help="Get conversation history")
     subparsers.add_parser("clear", help="Clear conversation history")
+    refuse_p = subparsers.add_parser("local-refusal", help="Persist a LOCAL widget refusal so the user sees it (status + history, like a backend refusal)")
+    refuse_p.add_argument("--message", dest="message", required=True, help="Fixed refusal text (never interpolated with screen content)")
     
     models_p = subparsers.add_parser("models", help="List active providers and models for an engine")
     models_p.add_argument("--engine", dest="engine", default=None, help="Agent engine name (hermes, omp, claude, codex)")
@@ -6384,9 +6831,12 @@ def main():
         print(json.dumps(get_status(), ensure_ascii=False))
     elif args.command == "ask":
         query_text = args.query
+        selection_snapshot = None
         if getattr(args, "query_stdin", False):
             try:
-                query_text = read_framed_stdin(getattr(args, "stdin_end", "") or "")
+                query_text, selection_snapshot = read_framed_stdin_with_snapshot(
+                    getattr(args, "stdin_end", "") or "",
+                    getattr(args, "stdin_snap", None) or None)
             except Exception as e:
                 print(json.dumps({"ok": False, "error": f"Bad stdin payload: {e}"},
                                  ensure_ascii=False))
@@ -6395,7 +6845,7 @@ def main():
             # The user refused this card: retire it before the refusal message is
             # sent, so the same proposal cannot be approved afterwards.
             _deny_approved_proposal(str(args.deny_id))
-        res = ask(query_text, image_path=args.image, file_path=args.file, screen_context=args.screen, situation_context=args.situation, model=args.model, provider=args.provider, bypass_sandbox=getattr(args, 'bypass_sandbox', False), approve_id=getattr(args, 'approve_id', None), deny_id=getattr(args, 'deny_id', None))
+        res = ask(query_text, image_path=args.image, file_path=args.file, screen_context=args.screen, situation_context=args.situation, model=args.model, provider=args.provider, bypass_sandbox=getattr(args, 'bypass_sandbox', False), approve_id=getattr(args, 'approve_id', None), deny_id=getattr(args, 'deny_id', None), selection_snapshot=selection_snapshot)
         print(json.dumps(res, ensure_ascii=False))
     elif args.command == "inspect-file":
         print(json.dumps(inspect_file(args.path), ensure_ascii=False))
@@ -6437,6 +6887,12 @@ def main():
         print(json.dumps(get_history(), ensure_ascii=False))
     elif args.command == "clear":
         print(json.dumps(clear_history(), ensure_ascii=False))
+    elif args.command == "local-refusal":
+        # The widget's LOCAL no-capture refusal must be as durable as a backend
+        # one: set_status + a history row, so the next status poll does not
+        # silently replace it. The message is a fixed widget-side string, never
+        # interpolated with screen content.
+        print(json.dumps(_ask_refused(args.message), ensure_ascii=False))
     elif args.command == "models":
         print(json.dumps(get_dynamic_engine_models(args.engine), ensure_ascii=False))
     elif args.command == "set-model":

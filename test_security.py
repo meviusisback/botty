@@ -55,6 +55,7 @@ for _name, _rel in (
     ("HERMES_BOTTY_STATE_DB", "hermes_profile/state.db"),
     ("OMP_CONFIG_FILE", "omp_config.yml"),
     ("OMP_MODELS_DB", "omp_models.db"),
+    ("SELECTION_CAPTURE_DIR", "selection_captures"),
 ):
     if not hasattr(botty_backend, _name):
         continue
@@ -79,9 +80,10 @@ class TestSecurityHardening(unittest.TestCase):
                      "PROPOSALS_FILE", "BOTTY_LOG_FILE", "CONTEXT_BRIDGE_FILE",
                      "VAULT_FILE", "APPROVED_STAGING_DIR",
                      "COMPACT_LOCK_FILE", "COMPACTION_LOG_FILE", "COMPACTION_STATE_FILE",
-                     "VOICE_PID_FILE", "SCREENSHOT_DIR"):
+                     "VOICE_PID_FILE", "SCREENSHOT_DIR", "SELECTION_CAPTURE_DIR"):
             self.orig[name] = getattr(botty_backend, name)
         botty_backend.BOTTY_DATA_DIR = self.data_dir
+        botty_backend.SELECTION_CAPTURE_DIR = self.data_dir / "selection_captures"
         botty_backend.HISTORY_FILE = self.data_dir / "history.json"
         botty_backend.HISTORY_ARCHIVE_FILE = self.data_dir / "history_archive.jsonl"
         botty_backend.CONFIG_FILE = self.data_dir / "config.json"
@@ -647,15 +649,63 @@ class TestSecurityHardening(unittest.TestCase):
         # Reaching this line proves the test process itself was not signalled.
 
     def test_dictation_audio_not_in_world_writable_tmp(self):
-        """B4/S3: the recording is the user's voice — it must live in a per-user
-        0700 runtime dir, never under /tmp with a predictable name."""
+        """B4/S3: the recording is the user's voice — it must live in a PRIVATE
+        directory: mode 0700, owned by the user, and not a fixed predictable
+        name in a world-writable directory. Tests the INVARIANT (dir mode and
+        owner), not the spelling of the path: with XDG_RUNTIME_DIR set it is
+        the runtime dir; without it, the profile dir; and when neither can be
+        created (read-only HOME), a private tempfile.mkdtemp dir — never /tmp
+        directly. The recording is transient: deleted right after
+        transcription."""
         rt = self.data_dir / "runtime"
         rt.mkdir(parents=True, exist_ok=True)
         with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(rt)}):
             wav = botty_backend._voice_wav_file()
-        self.assertFalse(str(wav).startswith("/tmp"), wav)
+        d = wav.parent
+        self.assertEqual(os.stat(d).st_mode & 0o777, 0o700, d)
+        self.assertEqual(os.stat(d).st_uid, os.getuid(), d)
         self.assertTrue(str(wav).startswith(str(rt)), wav)
-        self.assertEqual(os.stat(wav.parent).st_mode & 0o777, 0o700)
+
+    def test_dictation_fallback_is_a_private_temp_dir(self):
+        """The last-resort branch (neither XDG_RUNTIME_DIR nor the profile dir
+        is creatable — a read-only parent): the recording goes into a PRIVATE
+        mkdtemp dir (0700, unpredictable name), never /tmp directly, and the
+        private-dir invariant holds there too."""
+        env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
+        # A read-only parent is what makes the profile dir uncreatable: mkdir
+        # under it fails with EACCES even as the owner.
+        ro_home = self.data_dir / "ro-home"
+        ro_home.mkdir(parents=True, exist_ok=True)
+        os.chmod(ro_home, 0o500)
+        data_dir = ro_home / "data"
+        try:
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch.object(botty_backend, "BOTTY_DATA_DIR", data_dir):
+                    wav = botty_backend._voice_wav_file()
+        finally:
+            os.chmod(ro_home, 0o700)  # let the temp cleanup recurse
+        d = wav.parent
+        self.assertEqual(os.stat(d).st_mode & 0o777, 0o700, d)
+        self.assertEqual(os.stat(d).st_uid, os.getuid(), d)
+        # Unpredictable name: not a fixed path another user could pre-plant.
+        self.assertTrue(d.name.startswith("botty-dictation-"), d)
+
+    def test_dictation_fallback_cleans_up_after_transcription(self):
+        """The transient promise: dictate_stop deletes the wav once read (only
+        a failed transcription keeps it, for a retry)."""
+        wav = self.data_dir / "fake" / "dictation.wav"
+        wav.parent.mkdir(parents=True, exist_ok=True)
+        wav.write_bytes(b"RIFF" + b"\0" * 2000)
+        os.chmod(wav.parent, 0o700)
+        botty_backend.VOICE_PID_FILE.write_text("1", encoding="utf-8")
+        with mock.patch.object(botty_backend, "_voice_wav_file", return_value=wav), \
+             mock.patch.object(botty_backend, "_pid_is_ffmpeg", return_value=False), \
+             mock.patch.object(botty_backend.subprocess, "run",
+                               side_effect=lambda *a, **k: mock.Mock(stdout="hello", stderr="")):
+            res = botty_backend.dictate_stop()
+        self.assertTrue(res.get("ok"), res)
+        self.assertFalse(wav.exists(),
+                         "the recording must be deleted after transcription")
 
     def test_notification_argv_is_static_copy(self):
         """Class 13: notification argv is world-readable (hidepid off), so no
@@ -1715,7 +1765,7 @@ class TestNoLiveDataAccess(unittest.TestCase):
                      "COMPACTION_LOG_FILE", "COMPACTION_STATE_FILE", "VOICE_PID_FILE",
                      "SCREENSHOT_DIR", "HERMES_CONFIG_FILE",
                      "HERMES_BOTTY_DIR", "HERMES_BOTTY_STATE_DB",
-                     "OMP_CONFIG_FILE", "OMP_MODELS_DB"):
+                     "OMP_CONFIG_FILE", "OMP_MODELS_DB", "SELECTION_CAPTURE_DIR"):
             value = getattr(botty_backend, name, None)
             if value is None:
                 continue

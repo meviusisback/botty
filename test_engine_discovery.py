@@ -92,7 +92,13 @@ class TestOnlyActiveSubscriptions(unittest.TestCase):
 
 class TestOmpModelCacheSchema(unittest.TestCase):
     def test_current_provider_id_schema_is_parsed(self):
-        with tempfile.TemporaryDirectory() as d:
+        # The provider set comes from _omp_active_provider_ids() (live agent.db /
+        # models.yml), so the fixture pins it: on a host whose live OMP state has
+        # no opencode-go credential, the schema test would otherwise pass/fail
+        # for the wrong reason.
+        with mock.patch.object(botty_backend, "_omp_active_provider_ids",
+                               return_value={"opencode-go"}), \
+ tempfile.TemporaryDirectory() as d:
             db = Path(d) / "models.db"
             conn = sqlite3.connect(str(db))
             conn.execute("CREATE TABLE model_cache (provider_id TEXT, version INTEGER, "

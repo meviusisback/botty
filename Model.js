@@ -517,7 +517,10 @@ function formatSituationSummary(sitData) {
 
   var count = (sitData.visible_tools && sitData.visible_tools.length) ? sitData.visible_tools.length : 1
   var subtitle = "Workspace " + (sitData.active_workspace !== undefined ? sitData.active_workspace : "1") + " • " + count + " tool" + (count > 1 ? "s" : "") + " visible on screen"
-  if (sitData.selection) {
+  // Whether a selection is actually staged is the composer's call (the capture
+  // must be the one the user reviewed): the chip only reports a capture that
+  // arrived WITH this snapshot (capture id + text both present).
+  if (sitData.selection && sitData.selection_capture && sitData.selection_capture.capture_id) {
     subtitle += " • Text selection captured"
   }
 

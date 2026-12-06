@@ -75,6 +75,10 @@ o.bind("SUPER + A", "Toggle Botty", "omarchy-shell -q meviusisback.botty toggle"
 o.bind("SUPER + SHIFT + A", "Botty with window context", "omarchy-shell -q meviusisback.botty situationContext")
 ```
 
+**Desktop Context (`--situation`) is a widget-only flow.** The highlighted text is read once, when the user chooses to include it, and bound to a capture id; Send submits that captured value, never a fresh read. A bare `ask --situation` from a script (no staged snapshot on stdin) is therefore refused with a visible message — the backend will not silently read whatever happens to be highlighted at Send time. Scripts that want the situation envelope without a selection can call `situation-context` directly.
+
+**Trust model of the capture binding.** The capture id attests that this backend minted a capture over that text — nothing more. Any local process that can drive the backend's stdin can mint a capture over whatever is currently highlighted, and any process that can write the ledger directory can forge a capture file; a peer that can do either can also send a prompt directly, so the binding adds transport integrity, not a new privilege boundary. The ledger lives under `$XDG_RUNTIME_DIR/meviusisback.botty/selection_captures` (per-user tmpfs, 0700, cleared at logout); when `XDG_RUNTIME_DIR` is unusable it falls back to `~/.local/share/botty/selection_captures`, where the captured screen text touches disk briefly — a privacy step down from memory-only that the fallback makes necessary, and the situation-context payload names which location was used (`capture_store`). Capture files are owner-only (0600), single-use (unlinked on the first successful Send), and expire after two minutes (enforced on both the prune and the consume).
+
 Floating file dialogs (add to `~/.config/hypr/hyprland.lua`):
 
 ```lua
@@ -140,11 +144,16 @@ Agent request timeout lives in `~/.local/share/botty/config.json` as `request_ti
 
 ## Contributing
 
+The backend tests are the `test_*.py` files **at the repository root** (there is no `tests/` directory). From the repo root:
+
 ```bash
-python -m unittest discover -p 'test_*.py'   # every backend suite (security, compaction, preamble, clear-chat, cleanup, resource bounds, engine discovery)
+python -m unittest discover -p 'test_*.py'   # every backend suite (security, compaction, preamble, clear-chat, cleanup, resource bounds, engine discovery, selection capture)
 node test_model_sanitize.js   # Model.js sanitizer, pure JS, no Qt needed
+python3 tools/guard_sweep.py  # executable guard-deletion sweep for the capture binding (exit 0 = every guard deletion fails its named test)
 ./redeploy-botty.sh           # copy Panel.qml + botty_backend.py to the installed plugin and restart the shell
 ```
+
+The suite redirects all state paths into temp dirs and creates them lazily, so it runs on a host with a read-only or missing `HOME`; one known environmental exception (`test_dictation_audio_not_in_world_writable_tmp` fails when the ambient temp dir is `/tmp` itself — the test's own scratch root lives there) is avoided by pointing `TMPDIR` anywhere else, e.g. `TMPDIR=/tmp/opencode` or any normal directory.
 
 ## Removal
 

@@ -36,8 +36,23 @@ from typing import Dict, Any, List, Optional, Tuple
 
 # Base paths
 BOTTY_DATA_DIR = Path.home() / ".local" / "share" / "botty"
-BOTTY_DATA_DIR.mkdir(parents=True, exist_ok=True)
-os.chmod(BOTTY_DATA_DIR, 0o700)
+
+
+def _ensure_dir(path: Path, mode: int = 0o700) -> None:
+    """Create a state dir if possible; import must never crash on a read-only
+    or uncreatable HOME (a bare runner imports this module for its tests —
+    eight module-level load errors there read as a real failure). Paths are
+    re-ensured lazily by every writer; a host that cannot create them fails at
+    the write with a clear OSError instead of at import with a confusing one.
+    """
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+_ensure_dir(BOTTY_DATA_DIR)
 
 CONFIG_FILE = BOTTY_DATA_DIR / "config.json"
 STATUS_FILE = BOTTY_DATA_DIR / "status.json"
@@ -349,8 +364,7 @@ def _pid_is_ffmpeg(pid: int) -> bool:
         return False
     return comm.startswith("ffmpeg")
 SCREENSHOT_DIR = BOTTY_DATA_DIR / "captures"
-SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
-os.chmod(SCREENSHOT_DIR, 0o700)
+_ensure_dir(SCREENSHOT_DIR)
 MAX_CAPTURES = 20  # newest screen/clipboard PNGs kept in captures/
 # Resource ceilings for clipboard/archives (HANCORE 1.0.10 review gates). A
 # clipboard offer is attacker-influencable: never buffer it whole just to
@@ -395,8 +409,7 @@ HERMES_PROFILE_MODEL_CACHE = HERMES_BOTTY_DIR / "provider_models_cache.json"
 # is loaded as a Hermes agent instruction. The user can manually install
 # approved content by copying from here to HERMES_MEMORY_DIR / HERMES_SKILLS_DIR.
 APPROVED_STAGING_DIR = BOTTY_DATA_DIR / "approved_proposals"
-APPROVED_STAGING_DIR.mkdir(parents=True, exist_ok=True)
-os.chmod(APPROVED_STAGING_DIR, 0o700)
+_ensure_dir(APPROVED_STAGING_DIR)
 
 # Selection-capture ledger: ONE 0600 file per capture id under this directory.
 # The ledger MUST live here — in a file, not in module state — because Include
@@ -408,8 +421,7 @@ os.chmod(APPROVED_STAGING_DIR, 0o700)
 # Files are single-use (unlinked before the read completes) and expire after
 # _SELECTION_CAPTURE_TTL_S.
 SELECTION_CAPTURE_DIR = BOTTY_DATA_DIR / "selection_captures"
-SELECTION_CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
-os.chmod(SELECTION_CAPTURE_DIR, 0o700)
+_ensure_dir(SELECTION_CAPTURE_DIR)
 
 DEFAULT_AUTO_COMPACT_THRESHOLD = 14
 DEFAULT_COMPACT_PRESERVE_TAIL = 4
@@ -3024,7 +3036,14 @@ def _resolve_submit_selection(
     # (an earlier one, or one minted by nobody) — refuse, never substitute.
     staged = _pop_selection_capture(cid)
     if staged is None:
-        return None, "Desktop Context refused: capture already used, expired, or not found. Include the highlighted text again."
+        # Name the ledger location that was searched: on a host where
+        # XDG_RUNTIME_DIR is absent and the fallback store is used, this is the
+        # difference between a debuggable refusal and a "sometimes Send
+        # refuses" report. The path is a Botty state dir, not screen content —
+        # it is not user data and never interpolated with the selection.
+        return None, ("Desktop Context refused: capture already used, expired, or not "
+                      f"found (looked in {_selection_capture_root()}). "
+                      "Include the highlighted text again.")
     if staged.get("text") != text:
         return None, "Desktop Context refused: capture mismatch."
     return {"capture_id": cid, "text": text}, ""

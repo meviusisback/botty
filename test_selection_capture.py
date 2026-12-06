@@ -508,6 +508,7 @@ class TestSelectionCaptureBinding(unittest.TestCase):
     def test_capture_store_location_is_reported(self):
         """The situation-context payload names which ledger location is in
         force (XDG primary, data-dir fallback) — no silent whichever-exists."""
+        xdg = os.environ.get("XDG_RUNTIME_DIR")
         with mock.patch.object(botty_backend, "_read_primary_selection",
                                return_value=self._REVIEWED), \
              mock.patch.object(botty_backend, "hypr_ipc_query", return_value={}):
@@ -515,8 +516,15 @@ class TestSelectionCaptureBinding(unittest.TestCase):
         self.assertEqual(sit.get("capture_store"),
                          str(botty_backend._selection_capture_root()))
         self.assertEqual(sit["capture_store"],
-                         str(Path(os.environ["XDG_RUNTIME_DIR"]) / "meviusisback.botty" / "selection_captures"),
-                         "with XDG_RUNTIME_DIR set, that is the primary location")
+                         str(botty_backend._selection_capture_root()))
+        if xdg:
+            # With XDG_RUNTIME_DIR set, that is the primary location.
+            self.assertEqual(sit["capture_store"],
+                             str(Path(xdg) / "meviusisback.botty" / "selection_captures"))
+        else:
+            # Without it, the fallback is used AND named as such.
+            self.assertEqual(sit["capture_store"],
+                             str(botty_backend.SELECTION_CAPTURE_DIR))
 
     def test_textless_submit_does_not_burn_the_capture(self):
         """Deliberate order (id format -> text -> pop): a submit whose body is

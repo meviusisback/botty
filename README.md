@@ -144,11 +144,16 @@ Agent request timeout lives in `~/.local/share/botty/config.json` as `request_ti
 
 ## Contributing
 
+The backend tests are the `test_*.py` files **at the repository root** (there is no `tests/` directory). From the repo root:
+
 ```bash
-python -m unittest discover -p 'test_*.py'   # every backend suite (security, compaction, preamble, clear-chat, cleanup, resource bounds, engine discovery)
+python -m unittest discover -p 'test_*.py'   # every backend suite (security, compaction, preamble, clear-chat, cleanup, resource bounds, engine discovery, selection capture)
 node test_model_sanitize.js   # Model.js sanitizer, pure JS, no Qt needed
+python3 tools/guard_sweep.py  # executable guard-deletion sweep for the capture binding (exit 0 = every guard deletion fails its named test)
 ./redeploy-botty.sh           # copy Panel.qml + botty_backend.py to the installed plugin and restart the shell
 ```
+
+The suite redirects all state paths into temp dirs and creates them lazily, so it runs on a host with a read-only or missing `HOME`; one known environmental exception (`test_dictation_audio_not_in_world_writable_tmp` fails when the ambient temp dir is `/tmp` itself — the test's own scratch root lives there) is avoided by pointing `TMPDIR` anywhere else, e.g. `TMPDIR=/tmp/opencode` or any normal directory.
 
 ## Removal
 

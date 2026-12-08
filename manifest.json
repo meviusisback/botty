@@ -15,7 +15,7 @@
   },
   "barWidget": {
     "displayName": "Botty",
-    "description": "Interactive AI desktop assistant in your Omarchy top bar. Read screen context, attach media, execute actions, switch models, and learn continuously.",
+    "description": "Interactive AI desktop assistant in your Omarchy top bar that stays legible on a light bar: read screen context, attach media, execute actions, switch models, and learn continuously.",
     "category": "AI",
     "aliases": [
       "botty",

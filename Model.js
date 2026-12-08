@@ -21,6 +21,91 @@ function statusColor(state, fg, accent, urgent, warning) {
 }
 
 /**
+ * WCAG relative luminance of one 0..1 colour channel.
+ */
+function _linearChannel(value) {
+  var c = Number(value)
+  if (!isFinite(c)) return 0
+  c = Math.max(0, Math.min(1, c))
+  return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+}
+
+/**
+ * The r/g/b of a QML colour (an object with r/g/b) or a "#rgb"/"#rrggbb"/
+ * "#rrggbbaa" string, as 0..1 channels. Null when it is neither.
+ */
+function _colorChannels(color) {
+  if (typeof color === "string") {
+    var s = color.trim()
+    if (s.charAt(0) !== "#") return null
+    if (s.length === 4)
+      return [parseInt(s.charAt(1) + s.charAt(1), 16) / 255,
+              parseInt(s.charAt(2) + s.charAt(2), 16) / 255,
+              parseInt(s.charAt(3) + s.charAt(3), 16) / 255]
+    if (s.length === 7 || s.length === 9)
+      return [parseInt(s.substr(1, 2), 16) / 255,
+              parseInt(s.substr(3, 2), 16) / 255,
+              parseInt(s.substr(5, 2), 16) / 255]
+    return null
+  }
+  if (!color) return null
+  return [Number(color.r), Number(color.g), Number(color.b)]
+}
+
+/**
+ * "#rrggbb" for 0..1 channels, rounded to the bytes that will be painted, so
+ * the colour that was measured is the colour that reaches the screen.
+ */
+function _colorHex(channels) {
+  var out = "#"
+  for (var i = 0; i < 3; i++) {
+    var v = Math.round(Math.max(0, Math.min(1, Number(channels[i]))) * 255)
+    out += (v < 16 ? "0" : "") + v.toString(16)
+  }
+  return out
+}
+
+/**
+ * WCAG contrast ratio between two colours, 1..21. 0 when either is not a colour.
+ */
+function contrastRatio(a, b) {
+  var ca = _colorChannels(a)
+  var cb = _colorChannels(b)
+  if (!ca || !cb) return 0
+  var la = 0.2126 * _linearChannel(ca[0]) + 0.7152 * _linearChannel(ca[1]) + 0.0722 * _linearChannel(ca[2])
+  var lb = 0.2126 * _linearChannel(cb[0]) + 0.7152 * _linearChannel(cb[1]) + 0.0722 * _linearChannel(cb[2])
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+}
+
+// WCAG AA for normal text. The bar's marks are held to the same floor so a state
+// reads at a glance rather than only under a colour meter.
+var CONTRAST_FLOOR = 4.5
+
+/**
+ * The accent as it can be painted on the bar. The theme accent is chosen against
+ * the theme background, so on a pale bar it can sit under the floor (rose-pine
+ * 3.14:1, japan-night 2.57:1) and a mark carrying a state disappears. Keep the
+ * accent's hue and walk it toward the bar ink in 1% steps, returning the first
+ * colour that clears the floor; when nothing clears, the ink is the only legible
+ * mark and the state rides on the glyph or its dot instead.
+ */
+function barAccent(accent, surface, ink) {
+  var a = _colorChannels(accent)
+  var k = _colorChannels(ink)
+  if (!a || !_colorChannels(surface) || !k) return accent
+  var own = _colorHex(a)
+  if (contrastRatio(own, surface) >= CONTRAST_FLOOR) return own
+  for (var step = 1; step <= 100; step++) {
+    var t = step / 100
+    var mixed = _colorHex([a[0] + (k[0] - a[0]) * t,
+                           a[1] + (k[1] - a[1]) * t,
+                           a[2] + (k[2] - a[2]) * t])
+    if (contrastRatio(mixed, surface) >= CONTRAST_FLOOR) return mixed
+  }
+  return _colorHex(k)
+}
+
+/**
  * Returns Panda icon for the bar and headers.
  */
 function statusIcon(state) {

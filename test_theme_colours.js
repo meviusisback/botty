@@ -155,6 +155,80 @@ else bad('the bar slot paints glyph and label with root.barForeground', slotInk 
 if (popupSrc && /color: root\.foreground/.test(popupSrc)) ok('panel text still paints with root.foreground');
 else bad('panel text still paints with root.foreground', 'the popup lost its theme foreground');
 
+// ---- a slot mark is derived for the surface it is painted on ----------------
+// The theme accent is chosen against the theme background, so on a pale bar it
+// can sit under 4.5:1 and the mark carrying a state disappears. Model.barAccent
+// keeps the accent's hue and walks it toward the bar ink until it clears. The
+// fixtures are the four installed palettes that failed when measured; the test
+// re-measures independently of the implementation.
+function wcagChannel(v) {
+  return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+}
+function wcagLuminance(hex) {
+  const h = String(hex).replace('#', '');
+  const ch = [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16) / 255);
+  return 0.2126 * wcagChannel(ch[0]) + 0.7152 * wcagChannel(ch[1]) + 0.0722 * wcagChannel(ch[2]);
+}
+function wcagRatio(a, b) {
+  const la = wcagLuminance(a);
+  const lb = wcagLuminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+function channels(hex) {
+  const h = String(hex).replace('#', '');
+  return [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16));
+}
+
+const barAccent = sandbox.barAccent;
+if (typeof barAccent !== 'function') bad('Model.barAccent exists');
+else ok('Model.barAccent exists');
+
+const failingSurfaces = [
+  ['rose-pine (light)', '#56949f', '#faf4ed', '#575279', 3.14],
+  ['catppuccin-latte (light)', '#1e66f5', '#eff1f5', '#4c4f69', 4.34],
+  ['miasma (dark)', '#78824b', '#222222', '#c2c2b0', 3.86],
+  ['japan-night (dark)', '#2b5e8f', '#0b1b2b', '#b9b6a7', 2.57],
+];
+if (typeof barAccent === 'function') {
+  for (const [name, accent, surface, ink, measuredBefore] of failingSurfaces) {
+    const before = wcagRatio(accent, surface);
+    const derived = barAccent(accent, surface, ink);
+    const after = wcagRatio(derived, surface);
+    if (Math.abs(before - measuredBefore) < 0.02 && after >= 4.5 && after > before)
+      ok('barAccent clears 4.5:1 on ' + name + ' (' + before.toFixed(2) + ' -> ' + after.toFixed(2) + ')');
+    else bad('barAccent clears 4.5:1 on ' + name, 'before ' + before.toFixed(2) + ', after ' + after.toFixed(2));
+
+    const a = channels(accent), k = channels(ink), d = channels(derived);
+    const onSegment = d.every((v, i) => v >= Math.min(a[i], k[i]) - 1 && v <= Math.max(a[i], k[i]) + 1);
+    if (onSegment) ok('barAccent keeps ' + name + "'s accent as the start and the bar ink as the end");
+    else bad('barAccent keeps the accent as the start and the bar ink as the end', name + ' left that segment: ' + derived);
+  }
+
+  if (barAccent('#89b4fa', '#1e1e2e', '#cdd6f4') === '#89b4fa') ok('barAccent leaves an accent that already clears alone (catppuccin 7.79:1)');
+  else bad('barAccent leaves an accent that already clears alone', 'returned ' + barAccent('#89b4fa', '#1e1e2e', '#cdd6f4'));
+
+  if (barAccent('#808080', '#808080', '#909090') === '#909090') ok('barAccent falls back to the bar ink when no mix clears');
+  else bad('barAccent falls back to the bar ink when no mix clears', 'returned ' + barAccent('#808080', '#808080', '#909090'));
+}
+
+// The bar slot is the only place that needs the derived accent; the popup keeps
+// the theme accent, which is chosen against its own surface.
+if (/readonly property color barAccent: Model\.barAccent\(accent, barSurface, barForeground\)/.test(panel)) ok('barAccent is derived from the accent, the bar surface and the bar ink');
+else bad('barAccent is derived from the accent, the bar surface and the bar ink');
+if (slotSrc && !/root\.accent/.test(slotSrc)) ok('the bar slot paints no raw root.accent');
+else bad('the bar slot paints no raw root.accent', 'the theme accent is back on the bar surface');
+const slotAccentReads = (slotSrc.match(/root\.barAccent/g) || []).length;
+const slotGlyphs = (slotSrc.match(/root\.barForeground, root\.barAccent/g) || []).length;
+const slotDots = (slotSrc.match(/root\.barAccent, root\.barAccent/g) || []).length;
+if (slotGlyphs === 2) ok('both slot glyphs pass the derived accent as their accent role');
+else bad('both slot glyphs pass the derived accent as their accent role', slotGlyphs + ' found');
+if (slotDots === 2) ok('both status dots paint the derived accent');
+else bad('both status dots paint the derived accent', slotDots + ' found, expected 2');
+if (slotAccentReads === 6) ok('every slot accent read is the derived one (two glyphs, two dots)');
+else bad('every slot accent read is the derived one', slotAccentReads + ' read(s) found, expected 6');
+if (popupSrc && /root\.accent/.test(popupSrc)) ok('panel chrome keeps the theme accent');
+else bad('panel chrome keeps the theme accent', 'the popup lost its accent');
+
 if (failures.length) {
   console.error('\ntheme colours: ' + failures.length + ' failure(s)');
   process.exit(1);

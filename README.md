@@ -109,6 +109,10 @@ Long-running requests get **600 seconds** by default before a timeout is reporte
 
 Optional engines (switch in Settings): `omp`, `opencode`, `pi`, `claude`, `codex`. Optional voice: [`voxtype`](https://github.com/NousResearch/voxtype) with a local Whisper model. Non-Omarchy Hyprland setups work if the binaries exist, but notifications and summons rely on Omarchy's shell helpers (`omarchy-shell`, `omarchy-notification-send`).
 
+Requires Omarchy 4.6.0 or newer. The panel binds the shell's `warning` palette role for
+states that need your decision; that role does not exist on older shells, so those
+indicators render without a colour instead of in the wrong one.
+
 ## Configuration
 
 Widget settings (Omarchy plugin settings UI, defaults from `manifest.json`):

@@ -14,6 +14,16 @@ from unittest import mock
 
 import botty_backend
 
+# The omp provider-discovery tests below exercise a models.yml parser that the
+# backend imports lazily. Without PyYAML that path degrades to "no providers",
+# so a missing dependency must FAIL here by name instead of slipping past as a
+# bare assertion about an empty set (a skip would read as a pass).
+try:
+    import yaml as _yaml  # noqa: F401
+    _YAML_AVAILABLE = True
+except Exception:  # pragma: no cover - dependency guard
+    _YAML_AVAILABLE = False
+
 
 class TestEngineList(unittest.TestCase):
     def test_all_local_engines_are_exposed(self):
@@ -155,6 +165,12 @@ class TestOmpCustomProviderCredentials(unittest.TestCase):
     documented was looked up under a name nobody sets and silently vanished from
     the catalog.
     """
+
+    def setUp(self):
+        if not _YAML_AVAILABLE:
+            self.fail("PyYAML is required to exercise the omp models.yml discovery path; "
+                      "install it (Arch: python-yaml). Without it the backend silently "
+                      "reports no custom providers, and a skipped test would read as a pass.")
 
     def _discovered(self, api_key, env):
         with tempfile.TemporaryDirectory() as d:

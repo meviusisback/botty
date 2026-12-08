@@ -24,6 +24,7 @@ Panel {
   readonly property color muted: alpha(foreground, 0.45)
   readonly property color accent: Commons.Color.accent
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property color warning: Commons.Color.warning
   readonly property color track: Style.selectedFillFor(foreground, Commons.Color.accent)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -1845,7 +1846,7 @@ Panel {
     tooltipText: Model.getTooltipText(root.rawStatus, root.pendingPermissionId !== "")
     active: root.showStatusInBar && (root.rawStatus.state === "working" || root.rawStatus.state === "waiting")
     activeColor: root.showStatusInBar
-      ? Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent)
+      ? Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent, root.warning)
       : root.foreground
     opacity: root.showStatusInBar && root.rawStatus.state === "working" ? root.pulseOpacity : 1.0
 
@@ -1879,7 +1880,7 @@ Panel {
       radius: width / 2
       color: root.pendingPermissionId !== ""
         ? root.urgent
-        : Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent)
+        : Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning)
     }
   }
 
@@ -1920,7 +1921,7 @@ Panel {
         font.family: root.fontFamily
         font.pixelSize: Style.font.icon
         color: root.showStatusInBar
-          ? Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent)
+          ? Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent, root.warning)
           : root.foreground
         opacity: root.showStatusInBar && root.rawStatus.state === "working" ? root.pulseOpacity : 1.0
       }
@@ -1951,7 +1952,7 @@ Panel {
         radius: width / 2
         color: root.pendingPermissionId !== ""
           ? root.urgent
-          : Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent)
+          : Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning)
       }
     }
 
@@ -2050,14 +2051,14 @@ Panel {
           implicitWidth: Style.space(38)
           implicitHeight: Style.space(38)
           radius: Style.space(19)
-          color: root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent), 0.15)
-          borderSpec: Border.controlSpec("normal", root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent), 0.4), root.accent)
+          color: root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning), 0.15)
+          borderSpec: Border.controlSpec("normal", root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning), 0.4), root.accent)
 
           Text {
             textFormat: Text.PlainText
             anchors.centerIn: parent
             text: Model.statusIcon(root.rawStatus.state)
-            color: Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent)
+            color: Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent, root.warning)
             font.family: root.fontFamily
             font.pixelSize: Style.space(20)
             opacity: root.showStatusInBar && root.rawStatus.state === "working" ? root.pulseOpacity : 1.0
@@ -2082,8 +2083,8 @@ Panel {
 
             Rectangle {
               radius: Style.space(4)
-              color: root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent), 0.2)
-              border.color: root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent), 0.5)
+              color: root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning), 0.2)
+              border.color: root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning), 0.5)
               border.width: 1
               implicitWidth: statusText.implicitWidth + Style.space(8)
               implicitHeight: statusText.implicitHeight + Style.space(3)
@@ -2097,7 +2098,7 @@ Panel {
                 font.family: root.fontFamily
                 font.pixelSize: Style.space(9)
                 font.bold: true
-                color: Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent)
+                color: Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent, root.warning)
               }
             }
 
@@ -2177,7 +2178,7 @@ Panel {
               width: Style.space(9)
               height: Style.space(9)
               radius: width / 2
-              color: root.pendingProposals > 0 ? "#F59E0B" : "#4CAF50"
+              color: root.pendingProposals > 0 ? root.warning : root.accent
             }
             onClicked: {
               root.currentView = "memories"
@@ -2467,8 +2468,8 @@ Panel {
                   width: isUser ? Math.min(parent.width * 0.88, Math.max(contentCol.implicitWidth + Style.space(24), Style.space(140))) : (parent.width - Style.space(8))
                   implicitHeight: contentCol.implicitHeight + Style.space(20)
                   radius: Style.space(10)
-                  color: isSummary ? root.alpha("#f59e0b", 0.08) : (isUser ? root.alpha(root.accent, 0.12) : root.alpha(root.foreground, 0.04))
-                  borderSpec: Border.controlSpec("normal", isSummary ? root.alpha("#f59e0b", 0.3) : (isUser ? root.alpha(root.accent, 0.3) : root.alpha(root.foreground, 0.12)), isSummary ? "#f59e0b" : root.accent)
+                  color: isSummary ? root.alpha(root.warning, 0.08) : (isUser ? root.alpha(root.accent, 0.12) : root.alpha(root.foreground, 0.04))
+                  borderSpec: Border.controlSpec("normal", isSummary ? root.alpha(root.warning, 0.3) : (isUser ? root.alpha(root.accent, 0.3) : root.alpha(root.foreground, 0.12)), isSummary ? root.warning : root.accent)
 
                   ColumnLayout {
                     id: contentCol
@@ -2489,7 +2490,7 @@ Panel {
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
                         font.bold: true
-                        color: isSummary ? "#f59e0b" : (isUser ? root.accent : root.foreground)
+                        color: isSummary ? root.foreground : (isUser ? root.accent : root.foreground)
                       }
 
                       // Agent badge for assistant answers
@@ -2969,7 +2970,7 @@ Panel {
                           Text {
                             textFormat: Text.PlainText
                             text: "󰄬"
-                            color: "#10B981"
+                            color: root.accent
                             font.family: root.fontFamily
                             font.pixelSize: Style.font.caption
                           }
@@ -2998,8 +2999,8 @@ Panel {
                       Layout.fillWidth: true
                       implicitHeight: permCol.implicitHeight + Style.space(16)
                       radius: Style.space(6)
-                      color: root.alpha("#F59E0B", 0.14)
-                      borderSpec: Border.controlSpec("normal", root.alpha("#F59E0B", 0.55), "#F59E0B")
+                      color: root.alpha(root.warning, 0.14)
+                      borderSpec: Border.controlSpec("normal", root.alpha(root.warning, 0.55), root.warning)
 
                       ColumnLayout {
                         id: permCol
@@ -3025,7 +3026,7 @@ Panel {
                             font.family: root.fontFamily
                             font.pixelSize: Style.font.body
                             font.bold: true
-                            color: "#F59E0B"
+                            color: root.warning
                             Layout.fillWidth: true
                           }
                         }
@@ -3087,7 +3088,7 @@ Panel {
                             Layout.fillWidth: true
                             font.family: root.fontFamily
                             font.pixelSize: Style.space(10)
-                            color: "#F59E0B"
+                            color: root.warning
                           }
 
                           Button {
@@ -3290,8 +3291,8 @@ Panel {
             Layout.fillWidth: true
             implicitHeight: permBannerCol.implicitHeight + Style.space(16)
             radius: Style.space(8)
-            color: root.alpha("#F59E0B", 0.16)
-            borderSpec: Border.controlSpec("normal", root.alpha("#F59E0B", 0.6), "#F59E0B")
+            color: root.alpha(root.warning, 0.16)
+            borderSpec: Border.controlSpec("normal", root.alpha(root.warning, 0.6), root.warning)
 
             ColumnLayout {
               id: permBannerCol
@@ -3326,7 +3327,7 @@ Panel {
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
                     font.bold: true
-                    color: "#F59E0B"
+                    color: root.warning
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
                   }
@@ -3859,17 +3860,17 @@ Panel {
               id: proposalsHeader
               anchors.fill: parent
               radius: Style.space(6)
-              color: root.pendingProposals > 0 ? root.alpha("#F59E0B", 0.12) : root.alpha("#4CAF50", 0.12)
+              color: root.pendingProposals > 0 ? root.alpha(root.warning, 0.12) : root.alpha(root.accent, 0.12)
               borderSpec: root.pendingProposals > 0
-                ? Border.controlSpec("normal", root.alpha("#F59E0B", 0.4), "#F59E0B")
-                : Border.controlSpec("normal", root.alpha("#4CAF50", 0.4), "#4CAF50")
+                ? Border.controlSpec("normal", root.alpha(root.warning, 0.4), root.warning)
+                : Border.controlSpec("normal", root.alpha(root.accent, 0.4), root.accent)
               RowLayout {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.top: parent.top
                 anchors.margins: Style.space(6)
                 spacing: Style.space(8)
-                Text { text: root.pendingProposals > 0 ? "⚠" : "✅"; textFormat: Text.PlainText; font.pixelSize: Style.space(13); color: root.pendingProposals > 0 ? "#F59E0B" : "#4CAF50" }
+                Text { text: root.pendingProposals > 0 ? "⚠" : "✅"; textFormat: Text.PlainText; font.pixelSize: Style.space(13); color: root.pendingProposals > 0 ? root.warning : root.accent }
                 Text {
                   textFormat: Text.PlainText
                   text: {
@@ -3881,7 +3882,7 @@ Panel {
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                   font.bold: true
-                  color: root.pendingProposals > 0 ? "#F59E0B" : "#4CAF50"
+                  color: root.pendingProposals > 0 ? root.warning : root.accent
                   Layout.fillWidth: true
                 }
                 Text {
@@ -3916,8 +3917,8 @@ Panel {
                   radius: Style.space(6)
                   color: root.alpha(root.foreground, 0.05)
                   borderSpec: modelData.status === "approved"
-                    ? Border.controlSpec("normal", root.alpha("#4CAF50", 0.35), "#4CAF50")
-                    : Border.controlSpec("normal", root.alpha("#F59E0B", 0.35), "#F59E0B")
+                    ? Border.controlSpec("normal", root.alpha(root.accent, 0.35), root.accent)
+                    : Border.controlSpec("normal", root.alpha(root.warning, 0.35), root.warning)
                   ColumnLayout {
                     id: propCol
                     anchors.left: parent.left
@@ -3938,7 +3939,7 @@ Panel {
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(10)
                       font.bold: true
-                      color: modelData.status === "approved" ? "#4CAF50" : "#F59E0B"
+                      color: modelData.status === "approved" ? root.accent : root.warning
                       Layout.fillWidth: true
                       elide: Text.ElideRight
                     }
@@ -3984,7 +3985,7 @@ Panel {
                         text: "Saved to staging (outside Hermes)"
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(8)
-                        color: "#4CAF50"
+                        color: root.foreground
                       }
                       Button {
                         visible: modelData.status === "approved"
@@ -4521,7 +4522,7 @@ Panel {
                           text: isCurrent ? "󰄬" : "🐼"
                           font.family: root.fontFamily
                           font.pixelSize: Style.font.icon
-                          color: isCurrent ? "#10B981" : root.muted
+                          color: isCurrent ? root.accent : root.muted
                         }
 
                         ColumnLayout {
@@ -4580,8 +4581,8 @@ Panel {
               Layout.fillWidth: true
               implicitHeight: sbBoxCol.implicitHeight + Style.space(20)
               radius: Style.space(8)
-              color: root.sandboxMode ? root.alpha("#10B981", 0.08) : root.alpha("#F59E0B", 0.08)
-              borderSpec: Border.controlSpec("normal", root.sandboxMode ? root.alpha("#10B981", 0.3) : root.alpha("#F59E0B", 0.3), root.accent)
+              color: root.sandboxMode ? root.alpha(root.accent, 0.08) : root.alpha(root.warning, 0.08)
+              borderSpec: Border.controlSpec("normal", root.sandboxMode ? root.alpha(root.accent, 0.3) : root.alpha(root.warning, 0.3), root.accent)
 
               ColumnLayout {
                 id: sbBoxCol
@@ -4600,7 +4601,7 @@ Panel {
                     text: root.sandboxMode ? "󰒃" : "󰒄"
                     font.family: root.fontFamily
                     font.pixelSize: Style.space(24)
-                    color: root.sandboxMode ? "#10B981" : "#F59E0B"
+                    color: root.sandboxMode ? root.accent : root.warning
                   }
 
                   ColumnLayout {
@@ -4627,7 +4628,7 @@ Panel {
                         : "No card is shown automatically and no bypass is pre-granted: the Hermes engine still applies its own gate, so a dangerous write can be denied. A denied action can still be proposed, and approving it once runs exactly that proposal."
                       font.family: root.fontFamily
                       font.pixelSize: Style.space(10)
-                      color: root.sandboxMode && root.hermesEnforcement !== "enforced" ? "#F59E0B" : root.dim
+                      color: root.sandboxMode && root.hermesEnforcement !== "enforced" ? root.warning : root.dim
                       wrapMode: Text.Wrap
                       Layout.fillWidth: true
                     }
@@ -5134,7 +5135,7 @@ Panel {
                               font.family: "JetBrainsMono Nerd Font"
                               font.pixelSize: Style.space(10)
                               font.bold: true
-                              color: modelData.role === "user" ? root.accent : (modelData.role === "tool" ? "#34D399" : "#FBBF24")
+                              color: root.foreground
                             }
 
                             Item { Layout.fillWidth: true }
@@ -5200,8 +5201,8 @@ Panel {
                               Layout.fillWidth: true
                               implicitHeight: tcCol.implicitHeight + Style.space(10)
                               radius: Style.space(4)
-                              color: root.alpha("#38BDF8", 0.08)
-                              borderSpec: Border.controlSpec("normal", root.alpha("#38BDF8", 0.3), "#38BDF8")
+                              color: root.alpha(root.accent, 0.08)
+                              borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.3), root.accent)
 
                               ColumnLayout {
                                 id: tcCol
@@ -5220,7 +5221,7 @@ Panel {
                                     font.family: "JetBrainsMono Nerd Font"
                                     font.pixelSize: Style.space(9)
                                     font.bold: true
-                                    color: "#38BDF8"
+                                    color: root.accent
                                   }
                                 }
 

@@ -129,6 +129,140 @@ for (const [name, needle] of splitMarks) {
   else bad('role lost on the ' + name, 'the mark carrying the state is gone');
 }
 
+// ---- the bar slot paints the bar's ink, panel text keeps the theme foreground
+// Panel.qml serves both the bar slot (manifest entryPoints.barWidget) and Botty's
+// popup. The slot must paint with the bar's own contrast-aware colour, which is
+// what every stock widget uses; reading bar.foreground there painted the glyph in
+// the theme text colour, which is light-on-light on a light bar. Panel text does
+// not sit on the bar, so it keeps the theme foreground.
+if (/readonly property color foreground: Commons\.Color\.foreground/.test(panel)) ok('panel text takes the theme foreground');
+else bad('panel text takes the theme foreground', 'the local foreground still follows the bar surface');
+
+if (/readonly property color barForeground: bar \? bar\.barForeground : Commons\.Color\.foreground/.test(panel)) ok('the slot ink mirrors WidgetButton (bar.barForeground)');
+else bad('the slot ink mirrors WidgetButton (bar.barForeground)', 'no barForeground property reading bar.barForeground');
+
+const slotStart = panel.indexOf('// ------------------------------------------------------------- Bar Button (Icon Mode)');
+const slotEnd = panel.indexOf('// ------------------------------------------------------------- Main Popup Card');
+const slotSrc = slotStart === -1 || slotEnd <= slotStart ? '' : panel.slice(slotStart, slotEnd);
+const popupSrc = slotEnd === -1 ? '' : panel.slice(slotEnd);
+if (slotSrc) ok('the bar slot section is locatable');
+else bad('the bar slot section is locatable', 'the section markers moved');
+if (slotSrc && !/root\.foreground/.test(slotSrc)) ok('the bar slot never paints with root.foreground');
+else bad('the bar slot never paints with root.foreground', 'the slot reads the panel colour');
+const slotInk = (slotSrc.match(/root\.barForeground/g) || []).length;
+if (slotInk >= 5) ok('the bar slot paints glyph and label with root.barForeground');
+else bad('the bar slot paints glyph and label with root.barForeground', slotInk + ' read(s) found');
+if (popupSrc && /color: root\.foreground/.test(popupSrc)) ok('panel text still paints with root.foreground');
+else bad('panel text still paints with root.foreground', 'the popup lost its theme foreground');
+
+// ---- a slot mark is derived for the surface it is painted on ----------------
+// Copied from ente-auth 062144b: ActiveMark.js is byte-identical to the
+// reference, and Panel.qml carries its BarWidget.qml:37-38 surface expression.
+// The theme accent is chosen against the theme background, so on a pale bar it
+// can sit under 4.5:1 and the mark carrying a state disappears. The reference
+// walks it toward the bar ink and answers with the ink whenever the surface
+// cannot be sampled (a clear bar, or a bar whose own background alpha is under 1).
+function wcagChannel(v) {
+  return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+}
+function lum(color) {
+  const ch = typeof color === 'string'
+    ? [0, 2, 4].map(i => parseInt(color.replace('#', '').substr(i, 2), 16) / 255)
+    : [color.r, color.g, color.b];
+  return 0.2126 * wcagChannel(ch[0]) + 0.7152 * wcagChannel(ch[1]) + 0.0722 * wcagChannel(ch[2]);
+}
+function ratio(a, b) {
+  const la = lum(a);
+  const lb = lum(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+function colour(hex) {
+  const h = hex.replace('#', '');
+  return { r: parseInt(h.substr(0, 2), 16) / 255, g: parseInt(h.substr(2, 2), 16) / 255, b: parseInt(h.substr(4, 2), 16) / 255, a: 1 };
+}
+function bytes(color) {
+  return typeof color === 'string'
+    ? [0, 2, 4].map(i => parseInt(color.replace('#', '').substr(i, 2), 16))
+    : [color.r * 255, color.g * 255, color.b * 255];
+}
+
+// ".pragma library" is a QML directive, not JavaScript; strip it so node can
+// evaluate the same bytes the shell runs. Qt.rgba is the only QML global the
+// file touches.
+const markSandbox = { Qt: { rgba: function (r, g, b, a) { return { r: r, g: g, b: b, a: a === undefined ? 1 : a }; } } };
+vm.createContext(markSandbox);
+vm.runInContext(fs.readFileSync(path.join(__dirname, 'ActiveMark.js'), 'utf8').replace(/^\s*\.pragma\s+library\s*$/m, ''), markSandbox);
+const derive = markSandbox.derive;
+if (typeof derive === 'function') ok('ActiveMark.derive is loadable (ente-auth 062144b)');
+else bad('ActiveMark.derive is loadable', 'ActiveMark.js did not evaluate');
+if (markSandbox.CONTRAST_FLOOR === 4.5 && markSandbox.MIX_STEPS === 20) ok('ActiveMark keeps the reference constants (4.5 floor, 20 steps)');
+else bad('ActiveMark keeps the reference constants', 'floor ' + markSandbox.CONTRAST_FLOOR + ', steps ' + markSandbox.MIX_STEPS);
+
+const failingSurfaces = [
+  ['rose-pine (light)', '#56949f', '#faf4ed', '#575279', 3.14],
+  ['catppuccin-latte (light)', '#1e66f5', '#eff1f5', '#4c4f69', 4.34],
+  ['miasma (dark)', '#78824b', '#222222', '#c2c2b0', 3.86],
+  ['japan-night (dark)', '#2b5e8f', '#0b1b2b', '#b9b6a7', 2.57],
+];
+if (typeof derive === 'function') {
+  for (const [name, accent, surface, ink, measuredBefore] of failingSurfaces) {
+    const before = ratio(accent, surface);
+    const derived = derive(colour(accent), colour(ink), colour(surface));
+    const after = ratio(derived, surface);
+    if (Math.abs(before - measuredBefore) < 0.02 && after >= 4.5 && after > before)
+      ok('the mark clears 4.5:1 on ' + name + ' (' + before.toFixed(2) + ' -> ' + after.toFixed(2) + ')');
+    else bad('the mark clears 4.5:1 on ' + name, 'before ' + before.toFixed(2) + ', after ' + after.toFixed(2));
+
+    const a = bytes(accent), k = bytes(ink), d = bytes(derived);
+    const onSegment = d.every((v, i) => v >= Math.min(a[i], k[i]) - 1 && v <= Math.max(a[i], k[i]) + 1);
+    if (onSegment) ok('the mark stays on ' + name + "'s accent-to-ink segment");
+    else bad('the mark stays on the accent-to-ink segment', name + ' left it: ' + JSON.stringify(d));
+  }
+
+  const unchanged = derive(colour('#89b4fa'), colour('#cdd6f4'), colour('#1e1e2e'));
+  if (bytes(unchanged).every((v, i) => Math.abs(v - bytes('#89b4fa')[i]) <= 1)) ok('an accent that already clears comes back unchanged (catppuccin 7.79:1)');
+  else bad('an accent that already clears comes back unchanged', 'returned ' + JSON.stringify(bytes(unchanged)));
+
+  const ink = colour('#d4d5d9');
+  const unsampleable = [
+    ['clear bar (alpha 0)', { r: 0, g: 0, b: 0, a: 0 }],
+    ['themed translucent bar (alpha 0.35)', { r: 0.06, g: 0.09, b: 0.11, a: 0.35 }],
+    ['no surface at all', null],
+  ];
+  for (const [label, surface] of unsampleable) {
+    const got = derive(colour('#9bb0c2'), ink, surface);
+    if (got === ink) ok('an unsampleable surface (' + label + ') returns the bar ink');
+    else bad('an unsampleable surface returns the bar ink', label + ' returned ' + JSON.stringify(bytes(got)));
+  }
+
+  const farInk = colour('#909090');
+  const walked = derive(colour('#808080'), farInk, colour('#808080'));
+  if (walked === farInk) ok('a walk that cannot clear ends on the bar ink');
+  else bad('a walk that cannot clear ends on the bar ink', 'returned ' + JSON.stringify(bytes(walked)));
+}
+
+// The bar slot is the only place that needs the derived ink; the popup keeps
+// the theme accent, which is chosen against its own surface.
+if (/import "ActiveMark\.js" as ActiveMark/.test(panel)) ok('Panel.qml imports ActiveMark');
+else bad('Panel.qml imports ActiveMark', 'no ActiveMark import');
+if (/readonly property color barSurface:\s*\n\s*bar && !bar\.transparent && bar\.background\.a >= 0\.99 \? bar\.background : "transparent"/.test(panel)) ok("the surface gate is the reference's (transparent bar or alpha under 0.99 is unsampleable)");
+else bad("the surface gate is the reference's", 'both bar.transparent and the 0.99 alpha gate must be present');
+if (/readonly property color activeInk: ActiveMark\.derive\(accent, barForeground, barSurface\)/.test(panel)) ok('activeInk is derive() over the accent, the bar ink and the bar surface');
+else bad('activeInk is derive() over the accent, the bar ink and the bar surface', 'the call or its argument order changed');
+if (slotSrc && !/root\.accent/.test(slotSrc)) ok('the bar slot paints no raw root.accent');
+else bad('the bar slot paints no raw root.accent', 'the theme accent is back on the bar surface');
+const slotMarkGlyphs = (slotSrc.match(/root\.barForeground, root\.activeInk/g) || []).length;
+const slotMarkDots = (slotSrc.match(/root\.activeInk, root\.activeInk/g) || []).length;
+const slotMarkReads = (slotSrc.match(/root\.activeInk/g) || []).length;
+if (slotMarkGlyphs === 2) ok('both slot glyphs pass the derived ink as their accent role');
+else bad('both slot glyphs pass the derived ink as their accent role', slotMarkGlyphs + ' found');
+if (slotMarkDots === 2) ok('both status dots paint the derived ink');
+else bad('both status dots paint the derived ink', slotMarkDots + ' found, expected 2');
+if (slotMarkReads === 6) ok('every slot state mark reads the derived ink (two glyphs, two dots)');
+else bad('every slot state mark reads the derived ink', slotMarkReads + ' read(s) found, expected 6');
+if (popupSrc && /root\.accent/.test(popupSrc)) ok('panel chrome keeps the theme accent');
+else bad('panel chrome keeps the theme accent', 'the popup lost its accent');
+
 if (failures.length) {
   console.error('\ntheme colours: ' + failures.length + ' failure(s)');
   process.exit(1);

@@ -8,6 +8,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
+import "ActiveMark.js" as ActiveMark
 
 Panel {
   id: root
@@ -32,13 +33,19 @@ Panel {
   readonly property color accent: Commons.Color.accent
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color warning: Commons.Color.warning
-  // The surface the slot is drawn on, and the accent that can sit on it: the
-  // theme accent is chosen against the theme background, so on a pale bar it can
-  // fall under 4.5:1 (rose-pine 3.14:1, catppuccin-latte 4.34:1) and a state mark
-  // vanishes. Model.barAccent keeps the accent's hue and walks it toward the bar
-  // ink until it clears, the same treatment hw-monitor gives its hot colour.
-  readonly property color barSurface: bar ? bar.background : Commons.Color.background
-  readonly property color barAccent: Model.barAccent(accent, barSurface, barForeground)
+  // What the slot is drawn on, as far as the facade can tell: only an opaque bar
+  // has a surface the plugin can name. A clear bar draws over the wallpaper and
+  // a glassy one blends with it, and Ui/PluginBarApi.qml exposes neither, so
+  // this stays transparent there and the mark keeps the ink.
+  readonly property color barSurface:
+    bar && !bar.transparent && bar.background.a >= 0.99 ? bar.background : "transparent"
+  // Shown mark: the accent's hue, walked toward the bar ink until it holds its
+  // floor on the surface it lands on. The accent alone is chosen against the
+  // theme background, so on a pale bar it can vanish (rose-pine 3.14:1,
+  // catppuccin-latte 4.34:1). Copied from ente-auth 062144b: ActiveMark.js plus
+  // the BarWidget.qml:37-38 surface above. Where that surface is unsampleable,
+  // derive() answers with the ink and the glyph shape carries the state.
+  readonly property color activeInk: ActiveMark.derive(accent, barForeground, barSurface)
   readonly property color track: Style.selectedFillFor(foreground, Commons.Color.accent)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -1860,7 +1867,7 @@ Panel {
     tooltipText: Model.getTooltipText(root.rawStatus, root.pendingPermissionId !== "")
     active: root.showStatusInBar && (root.rawStatus.state === "working" || root.rawStatus.state === "waiting")
     activeColor: root.showStatusInBar
-      ? Model.statusColor(root.rawStatus.state, root.barForeground, root.barAccent, root.urgent, root.warning)
+      ? Model.statusColor(root.rawStatus.state, root.barForeground, root.activeInk, root.urgent, root.warning)
       : root.barForeground
     opacity: root.showStatusInBar && root.rawStatus.state === "working" ? root.pulseOpacity : 1.0
 
@@ -1894,7 +1901,7 @@ Panel {
       radius: width / 2
       color: root.pendingPermissionId !== ""
         ? root.urgent
-        : Model.statusColor(root.rawStatus.state, root.barAccent, root.barAccent, root.urgent, root.warning)
+        : Model.statusColor(root.rawStatus.state, root.activeInk, root.activeInk, root.urgent, root.warning)
     }
   }
 
@@ -1935,7 +1942,7 @@ Panel {
         font.family: root.fontFamily
         font.pixelSize: Style.font.icon
         color: root.showStatusInBar
-          ? Model.statusColor(root.rawStatus.state, root.barForeground, root.barAccent, root.urgent, root.warning)
+          ? Model.statusColor(root.rawStatus.state, root.barForeground, root.activeInk, root.urgent, root.warning)
           : root.barForeground
         opacity: root.showStatusInBar && root.rawStatus.state === "working" ? root.pulseOpacity : 1.0
       }
@@ -1966,7 +1973,7 @@ Panel {
         radius: width / 2
         color: root.pendingPermissionId !== ""
           ? root.urgent
-          : Model.statusColor(root.rawStatus.state, root.barAccent, root.barAccent, root.urgent, root.warning)
+          : Model.statusColor(root.rawStatus.state, root.activeInk, root.activeInk, root.urgent, root.warning)
       }
     }
 

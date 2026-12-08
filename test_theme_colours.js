@@ -161,7 +161,7 @@ else bad('panel text still paints with root.foreground', 'the popup lost its the
 // The theme accent is chosen against the theme background, so on a pale bar it
 // can sit under 4.5:1 and the mark carrying a state disappears. The reference
 // walks it toward the bar ink and answers with the ink whenever the surface
-// cannot be sampled (a clear or glassy bar: any alpha under 1).
+// cannot be sampled (a clear bar, or a bar whose own background alpha is under 1).
 function wcagChannel(v) {
   return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
 }
@@ -226,7 +226,7 @@ if (typeof derive === 'function') {
   const ink = colour('#d4d5d9');
   const unsampleable = [
     ['clear bar (alpha 0)', { r: 0, g: 0, b: 0, a: 0 }],
-    ['glassy bar (alpha 0.35)', { r: 0.06, g: 0.09, b: 0.11, a: 0.35 }],
+    ['themed translucent bar (alpha 0.35)', { r: 0.06, g: 0.09, b: 0.11, a: 0.35 }],
     ['no surface at all', null],
   ];
   for (const [label, surface] of unsampleable) {

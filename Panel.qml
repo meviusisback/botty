@@ -33,10 +33,14 @@ Panel {
   readonly property color accent: Commons.Color.accent
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color warning: Commons.Color.warning
-  // What the slot is drawn on, as far as the facade can tell: only an opaque bar
-  // has a surface the plugin can name. A clear bar draws over the wallpaper and
-  // a glassy one blends with it, and Ui/PluginBarApi.qml exposes neither, so
-  // this stays transparent there and the mark keeps the ink.
+  // What the slot is drawn on, as far as the facade can tell. Two cases hide
+  // here and they are not one: a CLEAR bar is detectable (bar.transparent, set
+  // by the shell for background "none", or a fill configured below full alpha)
+  // and leaves no nameable surface, so the mark keeps the ink; a GLASSY bar is
+  // not detectable at all — Ui/PluginBarApi.qml:24 exposes no glass flag and
+  // still reports the theme's opaque background — so it is taken at face value
+  // and the tint is computed against a colour the bar never paints. That is the
+  // residue, not a solved case.
   readonly property color barSurface:
     bar && !bar.transparent && bar.background.a >= 0.99 ? bar.background : "transparent"
   // Shown mark: the accent's hue, walked toward the bar ink until it holds its

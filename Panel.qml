@@ -19,7 +19,14 @@ Panel {
   implicitWidth: root.barShowsText ? Math.max(dataButton.implicitWidth, Style.space(120)) : button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  // Panel text sits on Botty's own surface, so it keeps the theme foreground and
+  // does not follow the bar's surface.
+  readonly property color foreground: Commons.Color.foreground
+  // The bar slot draws with the bar's own ink: every stock widget paints with
+  // Bar.barForeground, the bar's contrast-aware colour (WidgetButton.qml:12 is
+  // `bar.barForeground`). Reading bar.foreground here painted the glyph in the
+  // theme text colour, which is light-on-light on a light bar and disappears.
+  readonly property color barForeground: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.6)
   readonly property color muted: alpha(foreground, 0.45)
   readonly property color accent: Commons.Color.accent
@@ -1846,8 +1853,8 @@ Panel {
     tooltipText: Model.getTooltipText(root.rawStatus, root.pendingPermissionId !== "")
     active: root.showStatusInBar && (root.rawStatus.state === "working" || root.rawStatus.state === "waiting")
     activeColor: root.showStatusInBar
-      ? Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent, root.warning)
-      : root.foreground
+      ? Model.statusColor(root.rawStatus.state, root.barForeground, root.accent, root.urgent, root.warning)
+      : root.barForeground
     opacity: root.showStatusInBar && root.rawStatus.state === "working" ? root.pulseOpacity : 1.0
 
     onPressed: function(buttonCode) {
@@ -1921,8 +1928,8 @@ Panel {
         font.family: root.fontFamily
         font.pixelSize: Style.font.icon
         color: root.showStatusInBar
-          ? Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent, root.warning)
-          : root.foreground
+          ? Model.statusColor(root.rawStatus.state, root.barForeground, root.accent, root.urgent, root.warning)
+          : root.barForeground
         opacity: root.showStatusInBar && root.rawStatus.state === "working" ? root.pulseOpacity : 1.0
       }
 
@@ -1939,7 +1946,7 @@ Panel {
             : Model.getBarHeadline(root.rawStatus, 24)
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
-        color: root.foreground
+        color: root.barForeground
         elide: Text.ElideRight
       }
 

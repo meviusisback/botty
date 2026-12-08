@@ -129,6 +129,32 @@ for (const [name, needle] of splitMarks) {
   else bad('role lost on the ' + name, 'the mark carrying the state is gone');
 }
 
+// ---- the bar slot paints the bar's ink, panel text keeps the theme foreground
+// Panel.qml serves both the bar slot (manifest entryPoints.barWidget) and Botty's
+// popup. The slot must paint with the bar's own contrast-aware colour, which is
+// what every stock widget uses; reading bar.foreground there painted the glyph in
+// the theme text colour, which is light-on-light on a light bar. Panel text does
+// not sit on the bar, so it keeps the theme foreground.
+if (/readonly property color foreground: Commons\.Color\.foreground/.test(panel)) ok('panel text takes the theme foreground');
+else bad('panel text takes the theme foreground', 'the local foreground still follows the bar surface');
+
+if (/readonly property color barForeground: bar \? bar\.barForeground : Commons\.Color\.foreground/.test(panel)) ok('the slot ink mirrors WidgetButton (bar.barForeground)');
+else bad('the slot ink mirrors WidgetButton (bar.barForeground)', 'no barForeground property reading bar.barForeground');
+
+const slotStart = panel.indexOf('// ------------------------------------------------------------- Bar Button (Icon Mode)');
+const slotEnd = panel.indexOf('// ------------------------------------------------------------- Main Popup Card');
+const slotSrc = slotStart === -1 || slotEnd <= slotStart ? '' : panel.slice(slotStart, slotEnd);
+const popupSrc = slotEnd === -1 ? '' : panel.slice(slotEnd);
+if (slotSrc) ok('the bar slot section is locatable');
+else bad('the bar slot section is locatable', 'the section markers moved');
+if (slotSrc && !/root\.foreground/.test(slotSrc)) ok('the bar slot never paints with root.foreground');
+else bad('the bar slot never paints with root.foreground', 'the slot reads the panel colour');
+const slotInk = (slotSrc.match(/root\.barForeground/g) || []).length;
+if (slotInk >= 5) ok('the bar slot paints glyph and label with root.barForeground');
+else bad('the bar slot paints glyph and label with root.barForeground', slotInk + ' read(s) found');
+if (popupSrc && /color: root\.foreground/.test(popupSrc)) ok('panel text still paints with root.foreground');
+else bad('panel text still paints with root.foreground', 'the popup lost its theme foreground');
+
 if (failures.length) {
   console.error('\ntheme colours: ' + failures.length + ' failure(s)');
   process.exit(1);

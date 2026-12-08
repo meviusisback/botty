@@ -3,21 +3,21 @@
 /**
  * Returns color corresponding to the agent state.
  */
-function statusColor(state, fg, accent, urgent) {
+function statusColor(state, fg, accent, urgent, warning) {
   var s = String(state || "").toLowerCase()
   if (s === "working" || s === "busy" || s === "running" || s === "thinking") {
-    return accent || "#38BDF8"
+    return accent || fg
   }
   if (s === "waiting" || s === "prompt" || s === "input") {
-    return "#F59E0B"
+    return warning || accent || fg
   }
   if (s === "error" || s === "failed") {
-    return urgent || "#EF4444"
+    return urgent || fg
   }
   if (s === "done" || s === "completed") {
-    return "#10B981"
+    return accent || fg
   }
-  return fg || "#E2E8F0"
+  return fg || accent
 }
 
 /**

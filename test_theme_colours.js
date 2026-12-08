@@ -101,6 +101,34 @@ if (statusCalls.length > 0 && badCalls === 0) ok('every Model.statusColor call s
 else bad('every Model.statusColor call site passes root.warning as its fifth role',
          badCalls + ' call site(s) do not');
 
+// ---- state words are foreground, the role rides on a mark -------------------
+// A state caption painted in its semantic role is unreadable on the themes where
+// that role sits under 4.5:1 against its own background (accent 7/33, warning
+// 8/33). The split: the words stay foreground, the state is carried by the
+// coloured tint/border of the row. These checks pin both halves, so undoing the
+// split fails here instead of only showing up in a contrast table.
+if (!panel.includes('color: isSummary ? root.warning')) ok('compaction words are not warning-coloured');
+else bad('compaction words moved back to warning', 'the caption must stay foreground (Panel.qml:2493)');
+
+const stagingWindow = (panel.split('text: "Saved to staging (outside Hermes)"')[1] || '').slice(0, 260);
+if (stagingWindow.includes('color: root.foreground')) ok('saved-to-staging words are foreground');
+else bad('saved-to-staging words are not foreground', 'expected root.foreground near Panel.qml:3988');
+
+if (!panel.includes('modelData.role === "tool" ? root.accent')) ok('trace role label words are not role-coloured');
+else bad('trace role label moved back to accent', 'the label must stay foreground (Panel.qml:5138)');
+
+const splitMarks = [
+  ['compaction card tint (warning)', 'isSummary ? root.alpha(root.warning, 0.08)'],
+  ['compaction card border (warning)', 'isSummary ? root.alpha(root.warning, 0.3)'],
+  ['approved proposal border (accent)', '? Border.controlSpec("normal", root.alpha(root.accent, 0.35), root.accent)'],
+  ['tool-call card tint and border (accent)',
+   'color: root.alpha(root.accent, 0.08)\n                              borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.3), root.accent)'],
+];
+for (const [name, needle] of splitMarks) {
+  if (panel.includes(needle)) ok('role still on the ' + name);
+  else bad('role lost on the ' + name, 'the mark carrying the state is gone');
+}
+
 if (failures.length) {
   console.error('\ntheme colours: ' + failures.length + ' failure(s)');
   process.exit(1);

@@ -2490,7 +2490,7 @@ Panel {
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
                         font.bold: true
-                        color: isSummary ? root.warning : (isUser ? root.accent : root.foreground)
+                        color: isSummary ? root.foreground : (isUser ? root.accent : root.foreground)
                       }
 
                       // Agent badge for assistant answers
@@ -3985,7 +3985,7 @@ Panel {
                         text: "Saved to staging (outside Hermes)"
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(8)
-                        color: root.accent
+                        color: root.foreground
                       }
                       Button {
                         visible: modelData.status === "approved"
@@ -5135,7 +5135,7 @@ Panel {
                               font.family: "JetBrainsMono Nerd Font"
                               font.pixelSize: Style.space(10)
                               font.bold: true
-                              color: modelData.role === "tool" ? root.accent : root.foreground
+                              color: root.foreground
                             }
 
                             Item { Layout.fillWidth: true }

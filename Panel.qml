@@ -2468,8 +2468,8 @@ Panel {
                   width: isUser ? Math.min(parent.width * 0.88, Math.max(contentCol.implicitWidth + Style.space(24), Style.space(140))) : (parent.width - Style.space(8))
                   implicitHeight: contentCol.implicitHeight + Style.space(20)
                   radius: Style.space(10)
-                  color: isSummary ? root.alpha(root.muted, 0.08) : (isUser ? root.alpha(root.accent, 0.12) : root.alpha(root.foreground, 0.04))
-                  borderSpec: Border.controlSpec("normal", isSummary ? root.alpha(root.muted, 0.3) : (isUser ? root.alpha(root.accent, 0.3) : root.alpha(root.foreground, 0.12)), isSummary ? root.muted : root.accent)
+                  color: isSummary ? root.alpha(root.warning, 0.08) : (isUser ? root.alpha(root.accent, 0.12) : root.alpha(root.foreground, 0.04))
+                  borderSpec: Border.controlSpec("normal", isSummary ? root.alpha(root.warning, 0.3) : (isUser ? root.alpha(root.accent, 0.3) : root.alpha(root.foreground, 0.12)), isSummary ? root.warning : root.accent)
 
                   ColumnLayout {
                     id: contentCol
@@ -2490,7 +2490,7 @@ Panel {
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
                         font.bold: true
-                        color: isSummary ? root.muted : (isUser ? root.accent : root.foreground)
+                        color: isSummary ? root.warning : (isUser ? root.accent : root.foreground)
                       }
 
                       // Agent badge for assistant answers
@@ -2970,7 +2970,7 @@ Panel {
                           Text {
                             textFormat: Text.PlainText
                             text: "󰄬"
-                            color: root.muted
+                            color: root.accent
                             font.family: root.fontFamily
                             font.pixelSize: Style.font.caption
                           }
@@ -3985,7 +3985,7 @@ Panel {
                         text: "Saved to staging (outside Hermes)"
                         font.family: root.fontFamily
                         font.pixelSize: Style.space(8)
-                        color: root.muted
+                        color: root.accent
                       }
                       Button {
                         visible: modelData.status === "approved"
@@ -5135,7 +5135,7 @@ Panel {
                               font.family: "JetBrainsMono Nerd Font"
                               font.pixelSize: Style.space(10)
                               font.bold: true
-                              color: modelData.role === "tool" ? root.muted : root.foreground
+                              color: modelData.role === "tool" ? root.accent : root.foreground
                             }
 
                             Item { Layout.fillWidth: true }
@@ -5201,8 +5201,8 @@ Panel {
                               Layout.fillWidth: true
                               implicitHeight: tcCol.implicitHeight + Style.space(10)
                               radius: Style.space(4)
-                              color: root.alpha(root.foreground, 0.08)
-                              borderSpec: Border.controlSpec("normal", root.alpha(root.foreground, 0.3), root.accent)
+                              color: root.alpha(root.accent, 0.08)
+                              borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.3), root.accent)
 
                               ColumnLayout {
                                 id: tcCol
@@ -5221,7 +5221,7 @@ Panel {
                                     font.family: "JetBrainsMono Nerd Font"
                                     font.pixelSize: Style.space(9)
                                     font.bold: true
-                                    color: root.foreground
+                                    color: root.accent
                                   }
                                 }
 

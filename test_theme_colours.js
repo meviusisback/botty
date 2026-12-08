@@ -61,6 +61,46 @@ else bad('Panel.qml paints caution states with root.warning');
 if (/"#[0-9a-fA-F]{3,8}"/.test(src)) ok('Model.js keeps brand-mark literals only in the logo helpers');
 else bad('Model.js keeps brand-mark literals — expected the logo helpers to hold them');
 
+// ---- every statusColor call site passes the warning role --------------------
+// The helper takes five roles; a call site that drops the fifth argument would
+// silently fall back to accent, so pin the shape of every call, not just the
+// behaviour of the helper.
+function callArgs(text, callee) {
+  const out = [];
+  let i = 0;
+  while ((i = text.indexOf(callee, i)) !== -1) {
+    let j = i + callee.length;
+    let depth = 1;
+    let arg = '';
+    const args = [];
+    while (j < text.length && depth > 0) {
+      const ch = text[j];
+      if (ch === '(') { depth++; arg += ch; }
+      else if (ch === ')') { depth--; if (depth > 0) arg += ch; }
+      else if (ch === ',' && depth === 1) { args.push(arg.trim()); arg = ''; }
+      else arg += ch;
+      j++;
+    }
+    if (arg.trim()) args.push(arg.trim());
+    out.push(args);
+    i = j;
+  }
+  return out;
+}
+const statusCalls = callArgs(panel, 'Model.statusColor(');
+if (statusCalls.length === 10) ok('found 10 Model.statusColor call sites');
+else bad('found 10 Model.statusColor call sites', statusCalls.length + ' found');
+let badCalls = 0;
+statusCalls.forEach((args, idx) => {
+  if (args.length !== 5 || args[4] !== 'root.warning') {
+    badCalls++;
+    console.log('     call site ' + (idx + 1) + ' has args ' + JSON.stringify(args));
+  }
+});
+if (statusCalls.length > 0 && badCalls === 0) ok('every Model.statusColor call site passes root.warning as its fifth role');
+else bad('every Model.statusColor call site passes root.warning as its fifth role',
+         badCalls + ' call site(s) do not');
+
 if (failures.length) {
   console.error('\ntheme colours: ' + failures.length + ' failure(s)');
   process.exit(1);

@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "meviusisback.botty",
   "name": "Botty",
-  "version": "1.0.19",
+  "version": "1.1.0",
   "author": "meviusisback",
   "license": "MIT",
-  "description": "Desktop AI Agent assistant widget powered by Hermes profile Botty with screen awareness, multimodal media context, persistent memory, and native Omarchy desktop actions. Requires Omarchy 4.6.0 or newer.",
+  "description": "Lean desktop AI agent widget that follows the Omarchy default agent (or Hermes directly) with screen awareness, file context, persistent memory, sandbox approvals, and native Omarchy desktop actions. Requires Omarchy 4.6.0 or newer.",
   "kinds": [
     "bar-widget"
   ],
@@ -15,7 +15,7 @@
   },
   "barWidget": {
     "displayName": "Botty",
-    "description": "Interactive AI desktop assistant in your Omarchy top bar that stays legible on a light bar: read screen context, attach media, execute actions, switch models, and learn continuously.",
+    "description": "Lean interactive AI desktop assistant in your Omarchy top bar that stays legible on a light bar: read screen context, attach files, run actions, and switch models.",
     "category": "AI",
     "aliases": [
       "botty",
@@ -23,20 +23,10 @@
       "hermes-botty"
     ],
     "defaults": {
-      "refreshIntervalSec": 2,
       "barDisplay": "Icon",
       "showStatusInBar": true
     },
     "schema": [
-      {
-        "key": "refreshIntervalSec",
-        "type": "integer",
-        "label": "Refresh interval (seconds)",
-        "min": 1,
-        "max": 30,
-        "defaultValue": 2,
-        "description": "How frequently the widget polls for status updates."
-      },
       {
         "key": "barDisplay",
         "type": "enum",

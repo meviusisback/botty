@@ -802,6 +802,16 @@ Panel {
     setEngineProc.running = true
   }
 
+  // Promote the currently resolved engine to Omarchy's default coding agent.
+  // The backend allowlists installed agents only; the status poll picks up
+  // the new default within a refresh cycle.
+  function makeOmarchyDefault() {
+    var resolved = root.rawStatus.resolved_engine || ""
+    if (resolved === "") return
+    omarchyDefaultProc.command = ["python3", root.scriptPath(), "set-omarchy-default", resolved]
+    omarchyDefaultProc.running = true
+  }
+
   function selectModel(modelId, providerId) {
     var eng = root.rawStatus.active_engine || "hermes"
     var cmd = ["python3", root.scriptPath(), "set-model", modelId, "--engine", eng]
@@ -1467,6 +1477,19 @@ Panel {
       onStreamFinished: {
         root.fetchStatus()
         root.fetchModels(root.rawStatus.active_engine)
+      }
+    }
+  }
+
+  Process {
+    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
+    id: omarchyDefaultProc
+    stdout: StdioCollector {
+      waitForEnd: false
+      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(omarchyDefaultProc) }
+      onStreamFinished: {
+        root.fetchStatus()
+        if (!enginesProc.running) enginesProc.running = true
       }
     }
   }
@@ -2230,8 +2253,6 @@ Panel {
         Layout.fillWidth: true
         Layout.fillHeight: true
 
-        property bool contextRowOpen: false
-
         MouseArea {
           anchors.fill: parent
           z: -1
@@ -2256,10 +2277,14 @@ Panel {
               boundsBehavior: Flickable.StopAtBounds
               flickableDirection: Flickable.VerticalFlick
 
-              ScrollBar.vertical: ScrollBar {
+              ScrollBar.vertical: ThemedScrollBar {
                 id: chatVerticalScrollBar
                 policy: ScrollBar.AsNeeded
                 active: true
+                // Slightly outside the Flickable's right edge (inside the
+                // panel gutter) so the thumb never sits on top of text.
+                anchors.right: parent.right
+                anchors.rightMargin: -Style.space(4)
               }
 
               // Follow the tail while pinned: safe here because setting
@@ -3329,281 +3354,451 @@ Panel {
             }
           }
 
-          // Prompt & Context Controls
-          ColumnLayout {
+          // Composer: action toolbar and input in ONE bordered surface.
+          // The actions are not tabs sitting above the field — they are a
+          // toolbar row INSIDE the field's outline, separated by a hairline.
+          // Connection is structural: same surface, same radius, same
+          // width, so nothing can drift or overflow. Chips are icon-only at
+          // rest; hover scales the icon and springs the label out (driven by
+          // MouseArea.containsMouse, the real hover signal); toggled-on
+          // actions fill like any selected kit control.
+          BorderSurface {
+            id: promptInputContainer
             Layout.fillWidth: true
-            spacing: Style.space(6)
+            radius: Style.cornerRadius
+            color: Style.controlFill(promptInput.activeFocus, promptInput.hovered, root.foreground, root.accent)
+            borderSpec: Border.controlSpec(promptInput.activeFocus ? "focus" : (promptInput.hovered ? "hover-cursor" : "normal"), root.foreground, root.accent)
+            implicitHeight: composerColumn.implicitHeight
 
-            // Context menu row: attach / situation / screenshot / sandbox,
-            // hidden until the [+] button opens it.
-            RowLayout {
-              visible: chatViewItem.contextRowOpen
-              Layout.fillWidth: true
-              spacing: Style.space(6)
+            ColumnLayout {
+              id: composerColumn
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              spacing: 0
 
-              Button {
-                text: "Attach file"
-                iconText: "󰐕"
-                enabled: !root.isProcessing
-                implicitHeight: Style.space(32)
-                fontSize: Style.space(10)
-                tooltipText: "Attach file, document, code, or image (right-click [+] to paste clipboard image)"
-                onClicked: if (!pickFileProc.running) pickFileProc.running = true
-              }
-
-              Button {
-                text: "Situation"
-                iconText: "󰘦"
-                enabled: !root.isProcessing
-                selected: root.situationContextEnabled
-                implicitHeight: Style.space(32)
-                fontSize: Style.space(10)
-                tooltipText: root.situationContextEnabled ? "Situation context active (click to remove)" : "Desktop situation context (active window, directory, git repo, open tools)"
-                onClicked: {
-                  if (!root.situationContextEnabled) {
-                    root.fetchSituationContext()
-                  } else {
-                    root.situationContextEnabled = false
-                    root.situationData = null
-                    root.cancelPendingCaptureRequest()
-                    root.selectionCapture = null
-                  }
-                }
-              }
-
-              Button {
-                text: "Screenshot"
-                iconText: "󰄀"
-                enabled: !root.isProcessing
-                selected: root.screenContextEnabled
-                implicitHeight: Style.space(32)
-                fontSize: Style.space(10)
-                tooltipText: root.screenContextEnabled ? "Screenshot active (click to remove)" : "Capture a visual screenshot for image analysis"
-                onClicked: {
-                  if (!root.screenContextEnabled) {
-                    root.captureScreenNow()
-                  } else {
-                    root.screenContextEnabled = false
-                    root.attachedFilePath = ""
-                    root.lastCaptureInfo = null
-                  }
-                }
-              }
-
-              Button {
-                text: root.sandboxMode ? "Sandbox on" : "Sandbox off"
-                iconText: root.sandboxMode ? "󰒃" : "󰒄"
-                enabled: !root.isProcessing
-                selected: root.sandboxMode
-                implicitHeight: Style.space(32)
-                fontSize: Style.space(10)
-                tooltipText: root.sandboxMode
-                  ? "Sandbox active — writes denied until you approve (click to turn off)"
-                  : "Sandbox off — the engine gate still applies (click to turn on)"
-                onClicked: root.toggleSandboxMode()
-              }
-
-              Item { Layout.fillWidth: true }
-            }
-
-            // Input row: [+] [Text Field] [Mic] [Send]
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: Style.space(6)
-
-              // [+] opens the context menu row (attach / situation /
-              // screenshot / sandbox); the lock glyph keeps the sandbox
-              // state visible while the row is closed. Right-click still
-              // pastes a clipboard image.
-              Button {
-                id: contextBtn
-                enabled: !root.isProcessing
-                iconText: root.sandboxMode ? "󰒃" : "󰐕"
-                tooltipText: "Context menu: attach, situation, screenshot, sandbox (right-click: paste clipboard image)"
-                selected: chatViewItem.contextRowOpen
-                implicitHeight: Style.space(32)
-                implicitWidth: Style.space(32)
-                Layout.alignment: Qt.AlignBottom
-                fontSize: Style.space(14)
-                onClicked: chatViewItem.contextRowOpen = !chatViewItem.contextRowOpen
-                onRightClicked: root.attachClipboardImage()
-              }
-
-              // Multiline Expanding Text Input
-              BorderSurface {
-                id: promptInputContainer
+              // ── Action toolbar ──────────────────────────────────────────
+              // Labelled pills like the reference composer: icon + label are
+              // always visible. Hover animates only colour and icon scale
+              // (compositor-cheap, never layout) — animating layout sizes in
+              // QML can destabilise a RowLayout and blow the whole composer
+              // apart. Toggles carry the kit's selected fill + accent border.
+              RowLayout {
                 Layout.fillWidth: true
-                Layout.alignment: Qt.AlignBottom
-                radius: Style.cornerRadius
-                color: Style.controlFill(promptInput.activeFocus, promptInput.hovered, root.foreground, root.accent)
-                borderSpec: Border.controlSpec(promptInput.activeFocus ? "focus" : (promptInput.hovered ? "hover-cursor" : "normal"), root.foreground, root.accent)
-                implicitHeight: Math.min(Math.max(promptInputFlickable.contentHeight, Style.space(32)), Style.space(160))
+                Layout.preferredHeight: Style.space(28)
+                Layout.leftMargin: Style.space(6)
+                Layout.rightMargin: Style.space(6)
+                Layout.topMargin: Style.space(2)
+                spacing: Style.space(4)
 
-                Flickable {
-                  id: promptInputFlickable
-                  anchors.fill: parent
-                  anchors.topMargin: 1
-                  anchors.bottomMargin: 1
-                  anchors.leftMargin: Style.space(4)
-                  anchors.rightMargin: Style.space(4)
-                  clip: true
-                  contentWidth: width
-                  contentHeight: promptInput.implicitHeight
-                  boundsBehavior: Flickable.StopAtBounds
+                // Attach file (+ right-click pastes clipboard image)
+                Rectangle {
+                  id: chipAttach
+                  readonly property bool hovered: chipAttachMouse.containsMouse
+                  Layout.preferredHeight: Style.space(26)
+                  Layout.preferredWidth: implicitWidth
+                  implicitWidth: chipAttachRow.implicitWidth + Style.space(18)
+                  radius: Style.space(6)
+                  color: hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+                  border.width: 1
+                  border.color: "transparent"
+                  scale: chipAttachMouse.pressed ? 0.97 : 1.0
+                  transformOrigin: Item.Center
+                  Behavior on color { ColorAnimation { duration: 120 } }
+                  Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                  opacity: root.isProcessing ? 0.5 : 1.0
 
-                  ScrollBar.vertical: ScrollBar {
-                    policy: promptInput.lineCount > 4 ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
-                    active: true
+                  RowLayout {
+                    id: chipAttachRow
+                    anchors.centerIn: parent
+                    spacing: Style.space(5)
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "󰐕"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(12)
+                      color: chipAttach.hovered ? root.foreground : root.muted
+                      scale: chipAttach.hovered ? 1.12 : 1.0
+                      transformOrigin: Item.Center
+                      Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "Attach"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(10)
+                      color: chipAttach.hovered ? root.foreground : root.muted
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
                   }
 
-                  TextArea.flickable: TextArea {
-                    id: promptInput
-                    focus: false
-                    width: promptInputFlickable.width
-                    wrapMode: TextEdit.Wrap
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    color: root.foreground
-                    selectionColor: Style.selectionFillFor(root.foreground, root.accent)
-                    selectedTextColor: root.foreground
-                    placeholderTextColor: Qt.darker(root.foreground, 1.6)
-                    placeholderText: root.isRecordingVoice ? "🎙️ Listening… speak now (click mic to transcribe)" : (root.isProcessing ? "Botty is thinking… (you can type your next prompt)" : "Ask Botty or command a desktop action… (Enter to send, Shift+Enter for newline)")
-                    selectByMouse: true
-                    mouseSelectionMode: TextEdit.SelectCharacters
-                    leftPadding: Style.spacing.controlPaddingX
-                    rightPadding: Style.spacing.controlPaddingX
-                    topPadding: Style.spacing.inputPaddingY
-                    bottomPadding: Style.spacing.inputPaddingY
-                    background: null
+                  MouseArea {
+                    id: chipAttachMouse
+                    anchors.fill: parent
+                    enabled: !root.isProcessing
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: function(mouse) {
+                      if (mouse.button === Qt.RightButton)
+                        root.attachClipboardImage()
+                      else if (!pickFileProc.running)
+                        pickFileProc.running = true
+                    }
+                  }
+                }
 
-                    Keys.onReturnPressed: function(event) {
-                      if (event.modifiers & Qt.ShiftModifier) {
-                        event.accepted = false
+                // Screenshot toggle
+                Rectangle {
+                  id: chipShot
+                  readonly property bool active: root.screenContextEnabled
+                  readonly property bool hovered: chipShotMouse.containsMouse
+                  Layout.preferredHeight: Style.space(26)
+                  Layout.preferredWidth: implicitWidth
+                  implicitWidth: chipShotRow.implicitWidth + Style.space(18)
+                  radius: Style.space(6)
+                  color: active ? Style.selectedFillFor(root.foreground, root.accent)
+                       : (hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
+                  border.width: 1
+                  border.color: active ? root.alpha(root.accent, 0.6) : "transparent"
+                  scale: chipShotMouse.pressed ? 0.97 : 1.0
+                  transformOrigin: Item.Center
+                  Behavior on color { ColorAnimation { duration: 120 } }
+                  Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                  opacity: root.isProcessing ? 0.5 : 1.0
+
+                  RowLayout {
+                    id: chipShotRow
+                    anchors.centerIn: parent
+                    spacing: Style.space(5)
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "󰄀"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(12)
+                      color: chipShot.active ? root.accent : (chipShot.hovered ? root.foreground : root.muted)
+                      scale: chipShot.hovered ? 1.12 : 1.0
+                      transformOrigin: Item.Center
+                      Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "Screenshot"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(10)
+                      font.bold: chipShot.active
+                      color: (chipShot.active || chipShot.hovered) ? root.foreground : root.muted
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                  }
+
+                  MouseArea {
+                    id: chipShotMouse
+                    anchors.fill: parent
+                    enabled: !root.isProcessing
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      if (!root.screenContextEnabled) {
+                        root.captureScreenNow()
                       } else {
-                        if (!root.isProcessing && (text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
-                          root.sendQuery(text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
-                        }
-                        event.accepted = true
+                        root.screenContextEnabled = false
+                        root.attachedFilePath = ""
+                        root.lastCaptureInfo = null
                       }
                     }
+                  }
+                }
 
-                    Keys.onEnterPressed: function(event) {
-                      if (event.modifiers & Qt.ShiftModifier) {
-                        event.accepted = false
+                // Desktop context toggle
+                Rectangle {
+                  id: chipCtx
+                  readonly property bool active: root.situationContextEnabled
+                  readonly property bool hovered: chipCtxMouse.containsMouse
+                  Layout.preferredHeight: Style.space(26)
+                  Layout.preferredWidth: implicitWidth
+                  implicitWidth: chipCtxRow.implicitWidth + Style.space(18)
+                  radius: Style.space(6)
+                  color: active ? Style.selectedFillFor(root.foreground, root.accent)
+                       : (hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
+                  border.width: 1
+                  border.color: active ? root.alpha(root.accent, 0.6) : "transparent"
+                  scale: chipCtxMouse.pressed ? 0.97 : 1.0
+                  transformOrigin: Item.Center
+                  Behavior on color { ColorAnimation { duration: 120 } }
+                  Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                  opacity: root.isProcessing ? 0.5 : 1.0
+
+                  RowLayout {
+                    id: chipCtxRow
+                    anchors.centerIn: parent
+                    spacing: Style.space(5)
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "󰘦"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(12)
+                      color: chipCtx.active ? root.accent : (chipCtx.hovered ? root.foreground : root.muted)
+                      scale: chipCtx.hovered ? 1.12 : 1.0
+                      transformOrigin: Item.Center
+                      Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "Context"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(10)
+                      font.bold: chipCtx.active
+                      color: (chipCtx.active || chipCtx.hovered) ? root.foreground : root.muted
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                  }
+
+                  MouseArea {
+                    id: chipCtxMouse
+                    anchors.fill: parent
+                    enabled: !root.isProcessing
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      if (!root.situationContextEnabled) {
+                        root.fetchSituationContext()
                       } else {
-                        if (!root.isProcessing && (text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
-                          root.sendQuery(text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
-                        }
-                        event.accepted = true
+                        root.situationContextEnabled = false
+                        root.situationData = null
+                        root.cancelPendingCaptureRequest()
+                        root.selectionCapture = null
                       }
                     }
+                  }
+                }
 
-                    Keys.onPressed: function(event) {
-                      // SUPER + SHIFT + UP: select all previous text (cursor to start)
-                      if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
-                        if (typeof moveCursorSelection === "function") {
-                          moveCursorSelection(0)
-                        } else {
-                          select(0, cursorPosition)
-                        }
-                        event.accepted = true
-                        return
-                      }
+                // Sandbox toggle
+                Rectangle {
+                  id: chipSandbox
+                  readonly property bool active: root.sandboxMode
+                  readonly property bool hovered: chipSandboxMouse.containsMouse
+                  Layout.preferredHeight: Style.space(26)
+                  Layout.preferredWidth: implicitWidth
+                  implicitWidth: chipSandboxRow.implicitWidth + Style.space(18)
+                  radius: Style.space(6)
+                  color: active ? Style.selectedFillFor(root.foreground, root.accent)
+                       : (hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
+                  border.width: 1
+                  border.color: active ? root.alpha(root.accent, 0.6) : "transparent"
+                  scale: chipSandboxMouse.pressed ? 0.97 : 1.0
+                  transformOrigin: Item.Center
+                  Behavior on color { ColorAnimation { duration: 120 } }
+                  Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                  opacity: root.isProcessing ? 0.5 : 1.0
 
-                      // SUPER + SHIFT + DOWN: select till end of text (cursor to end)
-                      if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
-                        if (typeof moveCursorSelection === "function") {
-                          moveCursorSelection(text.length)
-                        } else {
-                          select(cursorPosition, text.length)
-                        }
-                        event.accepted = true
-                        return
-                      }
+                  RowLayout {
+                    id: chipSandboxRow
+                    anchors.centerIn: parent
+                    spacing: Style.space(5)
+                    Text {
+                      textFormat: Text.PlainText
+                      text: root.sandboxMode ? "󰒃" : "󰒄"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(12)
+                      color: chipSandbox.active ? root.accent : (chipSandbox.hovered ? root.foreground : root.muted)
+                      scale: chipSandbox.hovered ? 1.12 : 1.0
+                      transformOrigin: Item.Center
+                      Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "Sandbox"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(10)
+                      font.bold: chipSandbox.active
+                      color: (chipSandbox.active || chipSandbox.hovered) ? root.foreground : root.muted
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                  }
 
-                      // SUPER + UP (without shift): jump cursor to start
-                      if ((event.modifiers & Qt.MetaModifier) && !(event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
-                        cursorPosition = 0
-                        deselect()
-                        event.accepted = true
-                        return
-                      }
+                  MouseArea {
+                    id: chipSandboxMouse
+                    anchors.fill: parent
+                    enabled: !root.isProcessing
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.toggleSandboxMode()
+                  }
+                }
 
-                      // SUPER + DOWN (without shift): jump cursor to end
-                      if ((event.modifiers & Qt.MetaModifier) && !(event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
-                        cursorPosition = text.length
-                        deselect()
-                        event.accepted = true
-                        return
-                      }
+                Item { Layout.fillWidth: true }
+              }
 
-                      // PageUp / PageDown scrolls chat
-                      if (event.key === Qt.Key_PageUp) {
-                        root.scrollChat(-4)
-                        event.accepted = true
-                        return
-                      }
-                      if (event.key === Qt.Key_PageDown) {
-                        root.scrollChat(4)
-                        event.accepted = true
-                        return
-                      }
+              // Hairline separator between toolbar and input line
+              Rectangle {
+                Layout.fillWidth: true
+                Layout.leftMargin: Style.space(8)
+                Layout.rightMargin: Style.space(8)
+                implicitHeight: 1
+                color: root.alpha(root.foreground, 0.12)
+              }
 
-                      // Ctrl+Up / Ctrl+Down scrolls chat from input
-                      if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Up) {
+              // ── Input line ──────────────────────────────────────────────
+              RowLayout {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Style.space(34)
+                Layout.leftMargin: Style.space(6)
+                Layout.rightMargin: Style.space(6)
+                spacing: 0
+
+                TextField {
+                  id: promptInput
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: Style.space(34)
+                  Layout.alignment: Qt.AlignVCenter
+                  focus: false
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  color: root.foreground
+                  verticalAlignment: TextInput.AlignVCenter
+                  selectionColor: Style.selectionFillFor(root.foreground, root.accent)
+                  selectedTextColor: root.foreground
+                  placeholderTextColor: Qt.darker(root.foreground, 1.6)
+                  placeholderText: root.isRecordingVoice ? "🎙️ Listening… speak now (click mic to transcribe)" : (root.isProcessing ? "Botty is thinking… (you can type your next prompt)" : "Ask Botty… (Enter to send)")
+                  selectByMouse: true
+                  mouseSelectionMode: TextInput.SelectCharacters
+                  leftPadding: Style.spacing.controlPaddingX
+                  rightPadding: Style.spacing.controlPaddingX
+                  background: null
+
+                  Keys.onReturnPressed: function(event) {
+                    if (!root.isProcessing && (text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
+                      root.sendQuery(text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
+                    }
+                    event.accepted = true
+                  }
+
+                  Keys.onEnterPressed: function(event) {
+                    if (!root.isProcessing && (text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
+                      root.sendQuery(text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
+                    }
+                    event.accepted = true
+                  }
+
+                  Keys.onPressed: function(event) {
+                    // SUPER + SHIFT + UP: select all previous text (cursor to start)
+                    if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
+                      if (typeof moveCursorSelection === "function") {
+                        moveCursorSelection(0)
+                      } else {
+                        select(0, cursorPosition)
+                      }
+                      event.accepted = true
+                      return
+                    }
+
+                    // SUPER + SHIFT + DOWN: select till end of text (cursor to end)
+                    if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
+                      if (typeof moveCursorSelection === "function") {
+                        moveCursorSelection(text.length)
+                      } else {
+                        select(cursorPosition, text.length)
+                      }
+                      event.accepted = true
+                      return
+                    }
+
+                    // SUPER + UP (without shift): jump cursor to start
+                    if ((event.modifiers & Qt.MetaModifier) && !(event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
+                      cursorPosition = 0
+                      deselect()
+                      event.accepted = true
+                      return
+                    }
+
+                    // SUPER + DOWN (without shift): jump cursor to end
+                    if ((event.modifiers & Qt.MetaModifier) && !(event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
+                      cursorPosition = text.length
+                      deselect()
+                      event.accepted = true
+                      return
+                    }
+
+                    // PageUp / PageDown scrolls chat
+                    if (event.key === Qt.Key_PageUp) {
+                      root.scrollChat(-4)
+                      event.accepted = true
+                      return
+                    }
+                    if (event.key === Qt.Key_PageDown) {
+                      root.scrollChat(4)
+                      event.accepted = true
+                      return
+                    }
+
+                    // Ctrl+Up / Ctrl+Down scrolls chat from input
+                    if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Up) {
+                      root.scrollChat(-1)
+                      event.accepted = true
+                      return
+                    }
+                    if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Down) {
+                      root.scrollChat(1)
+                      event.accepted = true
+                      return
+                    }
+
+                    // Plain Up/Down when input is empty scrolls chat
+                    if (!event.modifiers && promptInput.text.length === 0) {
+                      if (event.key === Qt.Key_Up) {
                         root.scrollChat(-1)
                         event.accepted = true
                         return
                       }
-                      if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Down) {
+                      if (event.key === Qt.Key_Down) {
                         root.scrollChat(1)
                         event.accepted = true
                         return
-                      }
-
-                      // Plain Up/Down when input is empty scrolls chat
-                      if (!event.modifiers && promptInput.text.length === 0) {
-                        if (event.key === Qt.Key_Up) {
-                          root.scrollChat(-1)
-                          event.accepted = true
-                          return
-                        }
-                        if (event.key === Qt.Key_Down) {
-                          root.scrollChat(1)
-                          event.accepted = true
-                          return
-                        }
                       }
                     }
                   }
                 }
               }
 
-              // 5. Voice Dictation Button
-              Button {
-                id: micBtn
-                enabled: !root.isProcessing
-                iconText: root.isRecordingVoice ? "󰍬" : "󰍭"
-                tooltipText: root.isRecordingVoice ? "Stop recording & transcribe" : "Voice Dictation (Click to speak)"
-                selected: root.isRecordingVoice
-                opacity: root.isRecordingVoice ? root.voicePulseOpacity : 1.0
-                implicitHeight: Style.space(32)
-                implicitWidth: Style.space(32)
-                Layout.alignment: Qt.AlignBottom
-                onClicked: root.toggleVoiceDictation()
-              }
+              // ── Footer row: mic left, Send right ────────────────────────
+              RowLayout {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Style.space(32)
+                Layout.leftMargin: Style.space(6)
+                Layout.rightMargin: Style.space(6)
+                Layout.bottomMargin: Style.space(4)
+                spacing: Style.space(6)
 
-              // 6. Send Button
-              Button {
-                iconText: "󰒭"
-                text: "Send"
-                enabled: !root.isProcessing
-                selected: true
-                implicitHeight: Style.space(32)
-                Layout.alignment: Qt.AlignBottom
-                onClicked: {
-                  if (!root.isProcessing && (promptInput.text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
-                    root.sendQuery(promptInput.text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
+                Button {
+                  id: micBtn
+                  enabled: !root.isProcessing
+                  iconText: root.isRecordingVoice ? "󰍬" : "󰍭"
+                  tooltipText: root.isRecordingVoice ? "Stop recording & transcribe" : "Voice Dictation (Click to speak)"
+                  selected: root.isRecordingVoice
+                  opacity: root.isRecordingVoice ? root.voicePulseOpacity : 1.0
+                  implicitHeight: Style.space(28)
+                  implicitWidth: Style.space(28)
+                  onClicked: root.toggleVoiceDictation()
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Button {
+                  id: sendBtn
+                  iconText: "󰒭"
+                  text: "Send"
+                  enabled: !root.isProcessing
+                  selected: true
+                  implicitHeight: Style.space(28)
+                  onClicked: {
+                    if (!root.isProcessing && (promptInput.text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
+                      root.sendQuery(promptInput.text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
+                    }
                   }
                 }
               }
@@ -3697,6 +3892,7 @@ Panel {
 
          ScrollView {
             visible: root.pendingProposals > 0 || root.approvedProposals > 0
+            ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
             Layout.fillWidth: true
             implicitHeight: Math.min((root.pendingProposals + root.approvedProposals) * Style.space(64) + Style.space(8), Style.space(220))
             clip: true
@@ -3917,6 +4113,7 @@ Panel {
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
+            ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
 
             ListView {
               id: memoriesList
@@ -3997,6 +4194,7 @@ Panel {
             Layout.fillWidth: true
             implicitHeight: Style.space(130)
             clip: true
+            ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
 
             ListView {
               id: skillsList
@@ -4164,6 +4362,31 @@ Panel {
               }
             }
 
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(6)
+
+              Text {
+                textFormat: Text.PlainText
+                text: "Omarchy default: " + (root.rawStatus.omarchy_default_agent || "unset")
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: root.dim
+                elide: Text.ElideRight
+              }
+
+              Button {
+                text: "Make " + (root.rawStatus.resolved_engine || "") + " the Omarchy default"
+                visible: ["hermes", "omp", "opencode", "pi", "claude", "codex"].indexOf(root.rawStatus.resolved_engine || "") !== -1
+                         && (root.rawStatus.omarchy_default_agent || "") !== (root.rawStatus.resolved_engine || "")
+                implicitHeight: Style.space(26)
+                fontSize: Style.space(10)
+                onClicked: root.makeOmarchyDefault()
+              }
+
+              Item { Layout.fillWidth: true }
+            }
+
             Dropdown {
               id: providerDropdown
               Layout.fillWidth: true
@@ -4324,9 +4547,17 @@ Panel {
         readonly property var hermesTraceObj: (root.logsData && root.logsData.hermes_trace) ? root.logsData.hermes_trace : null
         readonly property var traceSteps: (hermesTraceObj && hermesTraceObj.steps) ? hermesTraceObj.steps : []
 
+        // Display-only truncation: the panel is 560px wide, so full reasoning
+        // traces and pretty-printed tool JSON made each step taller than the
+        // viewport. The Copy button still copies the full untruncated data.
+        function truncText(s, n) {
+          s = String(s || "")
+          return s.length > n ? s.substring(0, n) + "… [truncated in view — Copy for full text]" : s
+        }
+
         ColumnLayout {
           anchors.fill: parent
-          spacing: Style.space(10)
+          spacing: Style.space(6)
 
           RowLayout {
             Layout.fillWidth: true
@@ -4334,9 +4565,9 @@ Panel {
 
             Text {
               textFormat: Text.PlainText
-              text: "Hermes Task Trace & Real Agent Logs"
+              text: "Agent Logs"
               font.family: root.fontFamily
-              font.pixelSize: Style.font.title
+              font.pixelSize: Style.space(13)
               font.bold: true
               color: root.foreground
               elide: Text.ElideRight
@@ -4348,8 +4579,8 @@ Panel {
             Button {
               iconText: "󰌑"
               text: "Back to Chat"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(9)
               onClicked: { root.currentView = "chat" }
             }
           }
@@ -4357,41 +4588,41 @@ Panel {
           // Tab switchers & actions
           RowLayout {
             Layout.fillWidth: true
-            spacing: Style.space(5)
+            spacing: Style.space(4)
 
             Button {
               iconText: "󰈙"
-              text: "Hermes Trace"
+              text: "Trace"
               selected: logsViewItem.logTab === "hermes-trace"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(9)
               onClicked: { logsViewItem.logTab = "hermes-trace" }
             }
 
             Button {
               iconText: "󰚩"
-              text: "Agent Log"
+              text: "Agent"
               selected: logsViewItem.logTab === "hermes-agent"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(9)
               onClicked: { logsViewItem.logTab = "hermes-agent" }
             }
 
             Button {
               iconText: "󰅚"
-              text: "Errors Log"
+              text: "Errors"
               selected: logsViewItem.logTab === "hermes-errors"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(9)
               onClicked: { logsViewItem.logTab = "hermes-errors" }
             }
 
             Button {
               iconText: "󰘦"
-              text: "Botty Log"
+              text: "Botty"
               selected: logsViewItem.logTab === "botty-stream"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(9)
               onClicked: { logsViewItem.logTab = "botty-stream" }
             }
 
@@ -4400,8 +4631,8 @@ Panel {
               iconText: "󰈙"
               text: "Inspected"
               selected: logsViewItem.logTab === "inspected"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(9)
               onClicked: { logsViewItem.logTab = "inspected" }
             }
 
@@ -4410,18 +4641,18 @@ Panel {
             Button {
               iconText: "󰑐"
               tooltipText: "Refresh logs"
-              implicitWidth: Style.space(32)
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(11)
+              implicitWidth: Style.space(26)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(10)
               onClicked: root.fetchLogs()
             }
 
             Button {
               iconText: "󰆏"
               tooltipText: "Copy active view to clipboard"
-              implicitWidth: Style.space(32)
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(11)
+              implicitWidth: Style.space(26)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(10)
               onClicked: {
                 var contentToCopy = ""
                 if (logsViewItem.logTab === "hermes-trace") {
@@ -4442,9 +4673,9 @@ Panel {
             Button {
               iconText: "󰆴"
               tooltipText: "Clear botty.log"
-              implicitWidth: Style.space(32)
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(11)
+              implicitWidth: Style.space(26)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(10)
               onClicked: root.clearLogsNow()
             }
           }
@@ -4565,14 +4796,17 @@ Panel {
                   anchors.fill: parent
                   anchors.margins: Style.space(8)
                   clip: true
+                  ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
 
                   ListView {
                     id: traceList
                     model: logsViewItem.traceSteps
-                    spacing: Style.space(10)
+                    spacing: Style.space(6)
 
                     delegate: Item {
-                      width: traceList.width
+                      // Leave a gutter so the ScrollView's scrollbar never
+                      // covers the card's right edge.
+                      width: traceList.width - Style.space(10)
                       implicitHeight: stepCard.implicitHeight + Style.space(4)
 
                       BorderSurface {
@@ -4589,8 +4823,8 @@ Panel {
                           anchors.left: parent.left
                           anchors.right: parent.right
                           anchors.top: parent.top
-                          anchors.margins: Style.space(7)
-                          spacing: Style.space(6)
+                          anchors.margins: Style.space(5)
+                          spacing: Style.space(4)
 
                           // Step Header
                           RowLayout {
@@ -4599,7 +4833,7 @@ Panel {
 
                             Text {
                               textFormat: Text.PlainText
-                              text: modelData.role === "user" ? "󰀕 USER QUERY" : (modelData.role === "tool" ? ("󰘦 TOOL OUTPUT (" + (modelData.tool_name || "tool") + ")") : "🐼 HERMES ASSISTANT")
+                              text: modelData.role === "user" ? "USER" : (modelData.role === "tool" ? ("TOOL · " + (modelData.tool_name || "tool")) : "ASSISTANT")
                               font.family: "JetBrainsMono Nerd Font"
                               font.pixelSize: Style.space(10)
                               font.bold: true
@@ -4636,7 +4870,7 @@ Panel {
 
                               Text {
                                 textFormat: Text.PlainText
-                                text: "󰌵 MODEL REASONING & THOUGHT TRACE:"
+                                text: "REASONING:"
                                 font.family: "JetBrainsMono Nerd Font"
                                 font.pixelSize: Style.space(9)
                                 font.bold: true
@@ -4646,10 +4880,10 @@ Panel {
                               }
 
                               TextEdit {
-                                text: modelData.reasoning || ""
+                                text: logsViewItem.truncText(modelData.reasoning || "", 600)
                                 textFormat: TextEdit.PlainText
                                 font.family: "JetBrainsMono Nerd Font"
-                                font.pixelSize: Style.space(10)
+                                font.pixelSize: Style.space(9)
                                 color: root.foreground
                                 wrapMode: TextEdit.Wrap
                                 Layout.fillWidth: true
@@ -4694,10 +4928,10 @@ Panel {
                                 }
 
                                 TextEdit {
-                                  text: typeof modelData.arguments === "object" ? JSON.stringify(modelData.arguments, null, 2) : String(modelData.arguments || "")
+                                  text: logsViewItem.truncText(typeof modelData.arguments === "object" ? JSON.stringify(modelData.arguments) : String(modelData.arguments || ""), 500)
                                   textFormat: TextEdit.PlainText
                                   font.family: "JetBrainsMono Nerd Font"
-                                  font.pixelSize: Style.space(10)
+                                  font.pixelSize: Style.space(9)
                                   color: root.foreground
                                   wrapMode: TextEdit.Wrap
                                   Layout.fillWidth: true
@@ -4714,11 +4948,11 @@ Panel {
                           // Main Content Text
                           TextEdit {
                             visible: Boolean(modelData.content)
-                            text: modelData.content || ""
+                            text: logsViewItem.truncText(modelData.content || "", 1500)
                             textFormat: TextEdit.PlainText
                             wrapMode: TextEdit.Wrap
                             font.family: modelData.role === "tool" ? "JetBrainsMono Nerd Font" : root.fontFamily
-                            font.pixelSize: modelData.role === "tool" ? Style.space(10) : Style.font.body
+                            font.pixelSize: Style.space(10)
                             color: root.foreground
                             Layout.fillWidth: true
                             readOnly: true
@@ -4751,10 +4985,11 @@ Panel {
               anchors.fill: parent
               anchors.margins: Style.space(8)
               clip: true
+              ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
 
               TextEdit {
                 id: logDisplayArea
-                width: parent.width
+                width: parent.width - Style.space(10)
                 text: {
                   if (logsViewItem.logTab === "hermes-agent") {
                     return root.logsData.hermes_agent_log || "(Hermes agent.log is empty or not yet generated)"
@@ -4770,7 +5005,7 @@ Panel {
                 textFormat: TextEdit.PlainText
                 wrapMode: TextEdit.Wrap
                 font.family: "JetBrainsMono Nerd Font"
-                font.pixelSize: Style.space(11)
+                font.pixelSize: Style.space(10)
                 color: root.foreground
                 readOnly: true
                 selectByMouse: true

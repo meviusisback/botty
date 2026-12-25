@@ -19,6 +19,7 @@ import traceback
 import shutil
 import sqlite3
 import argparse
+import copy
 import mimetypes
 import hashlib
 import socket
@@ -711,7 +712,28 @@ OPENCODE_CONFIG_FILE = Path.home() / ".config" / "opencode" / "opencode.json"
 OPENCODE_AUTH_FILE = Path.home() / ".local" / "share" / "opencode" / "auth.json"
 OPENCODE_MODELS_CACHE = Path.home() / ".cache" / "opencode" / "models.json"
 
-ENGINE_IDS = ("hermes", "omp", "opencode", "pi", "claude", "codex")
+ENGINE_IDS = ("omarchy-default", "hermes", "omp", "opencode", "pi", "claude", "codex")
+
+# Pseudo-engine: follow Omarchy's own default coding agent
+# (~/.config/omarchy/defaults/agent, set via `omarchy default agent`) instead
+# of pinning Botty to one engine. Omarchy ids that Botty can actually run map
+# 1:1 (the binary name is the omarchy id for each); anything else Omarchy
+# offers (grok, cursor-agent, local, ...) has no Botty runner and falls back
+# to Hermes, exactly like a missing botty profile falls back to the default
+# Hermes profile.
+OMARCHY_DEFAULT_ENGINE_ID = "omarchy-default"
+OMARCHY_DEFAULT_AGENT_FILE = Path.home() / ".config" / "omarchy" / "defaults" / "agent"
+OMARCHY_AGENT_TO_ENGINE = {
+    "hermes": "hermes",
+    "omp": "omp", "oh-my-pi": "omp",
+    "opencode": "opencode", "open-code": "opencode",
+    "pi": "pi",
+    "claude": "claude", "claude-code": "claude",
+    "codex": "codex",
+}
+# Agents Botty may promote to the Omarchy default from Settings. Ids are
+# Omarchy's canonical ones (== binary name == Botty engine id for this set).
+OMARCHY_DEFAULTABLE_AGENTS = ("hermes", "omp", "opencode", "pi", "claude", "codex")
 ENGINE_NAMES = {
     "hermes": "Hermes (Botty)", "omp": "OMP (Oh My Pi)",
     "opencode": "OpenCode", "pi": "Pi",
@@ -2175,7 +2197,7 @@ def inspect_file(filepath: str) -> Dict[str, Any]:
 # ── Configuration, Sandboxing & Notifications ─────────────────────────────────
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "agent_engine": "hermes",
+    "agent_engine": "omarchy-default",
     "engine_models": {},
     "sandbox_mode": True,
     "request_timeout_seconds": DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -2188,7 +2210,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 def get_config() -> Dict[str, Any]:
-    cfg = load_json_file(CONFIG_FILE, DEFAULT_CONFIG)
+    # Deep copy: load_json_file returns DEFAULT_CONFIG itself when the file is
+    # absent, and callers mutate the result (agent_engine, notifications).
+    # Handing out the shared dict let one caller's write become everyone's
+    # default for the life of the process.
+    cfg = copy.deepcopy(load_json_file(CONFIG_FILE, DEFAULT_CONFIG))
     if "sandbox_mode" not in cfg:
         cfg["sandbox_mode"] = True
     if "notifications" not in cfg or not isinstance(cfg["notifications"], dict):
@@ -2320,7 +2346,7 @@ def get_sandbox_status() -> Dict[str, Any]:
     mode = get_sandbox_mode()
     enforcement = hermes_approval_enforcement() if mode else {"effective": "off"}
     try:
-        active_engine = get_active_engine()
+        active_engine = resolve_engine(get_active_engine())
     except Exception:
         active_engine = "unknown"
     return {
@@ -2486,8 +2512,63 @@ def send_system_notification(event_type: str, title: str, message: str, urgency:
 # ── Agent Engines & Models ────────────────────────────────────────────────────
 
 def get_active_engine() -> str:
+    """The configured Botty engine id (may be the omarchy-default pseudo-engine)."""
     cfg = get_config()
-    return cfg.get("agent_engine", "hermes")
+    return cfg.get("agent_engine", OMARCHY_DEFAULT_ENGINE_ID)
+
+
+def get_omarchy_default_agent() -> Optional[str]:
+    """Omarchy's default coding agent id, or None when unset/unreadable."""
+    try:
+        text = OMARCHY_DEFAULT_AGENT_FILE.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    first = text.splitlines()[0].strip() if text.splitlines() else ""
+    return first if re.fullmatch(r"[a-z0-9][a-z0-9-]*", first) else None
+
+
+def resolve_engine(engine: Optional[str] = None) -> str:
+    """Map a configured engine id to the concrete runner Botty will spawn.
+
+    The omarchy-default pseudo-engine resolves through Omarchy's default
+    agent file; an unset or Botty-unsupported Omarchy default falls back to
+    Hermes (which itself falls back to the default profile when the botty
+    profile is missing).
+    """
+    eng = engine or get_active_engine()
+    if eng != OMARCHY_DEFAULT_ENGINE_ID:
+        return eng
+    return OMARCHY_AGENT_TO_ENGINE.get(get_omarchy_default_agent() or "", "hermes")
+
+
+def set_omarchy_default_agent(agent_id: str) -> Dict[str, Any]:
+    """Make `agent_id` Omarchy's default coding agent (Settings action).
+
+    Goes through Omarchy's own `omarchy-default-agent --select`, never by
+    writing the defaults file directly. Only installed, Botty-runnable
+    agents qualify: `--select` on a missing agent would otherwise open a
+    floating-terminal installer, which a widget button must never trigger.
+    """
+    if agent_id not in OMARCHY_DEFAULTABLE_AGENTS:
+        return {"ok": False,
+                "error": f"Botty can only make these Omarchy defaults: {', '.join(OMARCHY_DEFAULTABLE_AGENTS)}"}
+    if not shutil.which(agent_id):
+        return {"ok": False, "error": f"'{agent_id}' is not installed on this machine."}
+    if not shutil.which("omarchy-default-agent"):
+        return {"ok": False, "error": "omarchy-default-agent not found; cannot change the Omarchy default."}
+    run = run_bounded_process(
+        ["omarchy-default-agent", "--select", agent_id],
+        timeout_s=30,
+        max_output_chars=AGENT_OUTPUT_CAP_CHARS,
+    )
+    if not (run.get("ok") and run.get("returncode") == 0):
+        err = cap_text(redact_secrets((run.get("stderr") or run.get("error") or "").strip()), 500)
+        return {"ok": False, "error": err or f"omarchy-default-agent failed (code {run.get('returncode')})."}
+    if get_omarchy_default_agent() != agent_id:
+        return {"ok": False, "error": "Omarchy did not record the new default agent."}
+    append_botty_log(f"OMARCHY DEFAULT AGENT set to {agent_id} (via Botty Settings)")
+    return {"ok": True, "omarchy_default_agent": agent_id,
+            "resolved_engine": resolve_engine(OMARCHY_DEFAULT_ENGINE_ID)}
 
 def set_active_engine(engine: str) -> Dict[str, Any]:
     valid = list(ENGINE_IDS)
@@ -2499,11 +2580,20 @@ def set_active_engine(engine: str) -> Dict[str, Any]:
     
     current_model = get_active_model_for_engine(engine)
     set_status(get_status().get("state", "idle"), headline=f"Agent: {engine.upper()} ({current_model.get('model', '')})")
-    return {"ok": True, "active_engine": engine, "active_model": current_model.get("model", ""), "active_provider": current_model.get("provider", "")}
+    return {"ok": True, "active_engine": engine, "resolved_engine": resolve_engine(engine),
+            "active_model": current_model.get("model", ""), "active_provider": current_model.get("provider", "")}
 
 def get_agent_engines() -> Dict[str, Any]:
     current_engine = get_active_engine()
     engines = [
+        {
+            "id": OMARCHY_DEFAULT_ENGINE_ID,
+            "name": f"Omarchy default ({resolve_engine(OMARCHY_DEFAULT_ENGINE_ID)})",
+            "desc": "Follow Omarchy's default coding agent (~/.config/omarchy/defaults/agent)",
+            "icon": "󰘚",
+            "available": bool(shutil.which(resolve_engine(OMARCHY_DEFAULT_ENGINE_ID)))
+                          or bool(shutil.which("omarchy-default-agent"))
+        },
         {
             "id": "hermes",
             "name": "Hermes (Botty)",
@@ -2550,6 +2640,8 @@ def get_agent_engines() -> Dict[str, Any]:
     return {
         "ok": True,
         "active_engine": current_engine,
+        "omarchy_default_agent": get_omarchy_default_agent() or "",
+        "resolved_engine": resolve_engine(current_engine),
         "engines": engines
     }
 
@@ -2720,7 +2812,7 @@ def _update_hermes_config_model(content: str, model_id: str, provider_id: str) -
 
 
 def get_active_model_for_engine(engine: Optional[str] = None) -> Dict[str, str]:
-    eng = engine or get_active_engine()
+    eng = resolve_engine(engine)
     cfg = load_json_file(CONFIG_FILE, {})
     engine_models = cfg.get("engine_models", {})
 
@@ -2811,6 +2903,8 @@ def get_status() -> Dict[str, Any]:
         status["pending_proposals"] = 0
         status["approved_proposals"] = 0
     status["sandbox_mode"] = get_sandbox_mode()
+    status["omarchy_default_agent"] = get_omarchy_default_agent() or ""
+    status["resolved_engine"] = resolve_engine(active_eng)
     status["hermes_profile"] = effective_hermes_profile() or "default"
     status["hermes_enforcement"] = hermes_approval_enforcement().get("effective", "enforced")
     # Exposed so the widget's process watchdog can stay above this budget: if the
@@ -2847,6 +2941,8 @@ def set_status(state: str, headline: str = "", last_query: str = "", last_answer
     active_eng = get_active_engine()
     active_m = get_active_model_for_engine(active_eng)
     current["active_engine"] = active_eng
+    current["omarchy_default_agent"] = get_omarchy_default_agent() or ""
+    current["resolved_engine"] = resolve_engine(active_eng)
     current["active_model"] = active_m.get("model", "")
     current["active_provider"] = active_m.get("provider", "")
     current["memory_count"] = count_memories()
@@ -5104,7 +5200,7 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
         prompt_parts.append(user_query)
     final_prompt = "\n".join(prompt_parts)
 
-    engine = get_active_engine()
+    engine = resolve_engine(get_active_engine())
     active_m = get_active_model_for_engine(engine)
     if approved_scope:
         # An approved run follows the engine that produced the card, not a
@@ -5707,7 +5803,7 @@ def _hermes_subscription_provider_ids() -> set:
 
 def get_dynamic_engine_models(engine_name: Optional[str] = None) -> Dict[str, Any]:
     """Returns dynamic provider and model choices checked strictly against each agent's real config."""
-    engine = engine_name or get_active_engine()
+    engine = resolve_engine(engine_name or get_active_engine())
     active_m = get_active_model_for_engine(engine)
 
     if engine == "hermes":
@@ -6053,7 +6149,7 @@ def set_model(model_id: str, provider_id: Optional[str] = None, engine_name: Opt
         return {"ok": False, "error": "Invalid model id."}
     if engine_name is not None and not _valid_engine_id(engine_name):
         return {"ok": False, "error": "Invalid engine id."}
-    engine = engine_name or get_active_engine()
+    engine = resolve_engine(engine_name or get_active_engine())
     cfg = load_json_file(CONFIG_FILE, {"agent_engine": engine, "engine_models": {}})
     if "engine_models" not in cfg:
         cfg["engine_models"] = {}
@@ -6781,7 +6877,7 @@ def _distill_and_compact_locked(force: bool, preserve_tail: Optional[int],
         f"{conv_text}"
     )
 
-    engine = get_active_engine()
+    engine = resolve_engine(get_active_engine())
     # Security (H2b): same gate as ask() — distillation spawns a fully capable
     # agent, and the omp/claude/codex branches have no approval gate. While
     # sandboxed, force Hermes (approval-gated); if Hermes is unavailable the
@@ -7184,6 +7280,8 @@ def main():
     subparsers.add_parser("engines", help="List available agent engines")
     set_e = subparsers.add_parser("set-engine", help="Set active agent engine (hermes, omp, claude, codex)")
     set_e.add_argument("engine", help="Engine name")
+    set_od = subparsers.add_parser("set-omarchy-default", help="Make an agent Omarchy's default coding agent")
+    set_od.add_argument("agent", help="Omarchy agent id (hermes, omp, opencode, pi, claude, codex)")
 
     subparsers.add_parser("vault-status", help="Get local AES-256 vault status")
     subparsers.add_parser("vault-backup", help="Create encrypted vault snapshot")
@@ -7320,6 +7418,8 @@ def main():
         print(json.dumps(get_agent_engines(), ensure_ascii=False))
     elif args.command == "set-engine":
         print(json.dumps(set_active_engine(args.engine), ensure_ascii=False))
+    elif args.command == "set-omarchy-default":
+        print(json.dumps(set_omarchy_default_agent(args.agent), ensure_ascii=False))
     elif args.command == "vault-status":
         print(json.dumps(get_vault_security_info(), ensure_ascii=False))
     elif args.command == "vault-backup":

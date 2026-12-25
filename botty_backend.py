@@ -19,6 +19,7 @@ import traceback
 import shutil
 import sqlite3
 import argparse
+import copy
 import mimetypes
 import hashlib
 import socket
@@ -559,6 +560,80 @@ HERMES_BOTTY_STATE_DB = Path.home() / ".hermes" / "profiles" / "botty" / "state.
 HERMES_CREATION_FLAGS = frozenset({"--max-turns", "--run-budget", "-m", "--model", "--provider"})
 
 
+def botty_profile_exists() -> bool:
+    """True when the dedicated Botty Hermes profile is installed.
+
+    Any one of its artifacts counts (profile dir, session ledger, config).
+    A path set patched away from the canonical layout under HERMES_DIR also
+    counts: test suites point these constants at temp dirs whose artifacts
+    may not exist yet, and that must never flip the resolver onto the live
+    default profile (set_model would then write ~/.hermes/config.yaml).
+    """
+    canonical_dir = HERMES_DIR / "profiles" / "botty"
+    pinned = (HERMES_BOTTY_DIR != canonical_dir
+              or HERMES_BOTTY_STATE_DB != canonical_dir / "state.db"
+              or HERMES_CONFIG_FILE != canonical_dir / "config.yaml"
+              or HERMES_STATE_DB != canonical_dir / "state.db")
+    return (pinned
+            or HERMES_BOTTY_DIR.is_dir()
+            or HERMES_BOTTY_STATE_DB.exists()
+            or HERMES_STATE_DB.exists()
+            or HERMES_CONFIG_FILE.exists())
+
+
+def effective_hermes_profile() -> Optional[str]:
+    """The Hermes profile Botty runs against: "botty", or None = default."""
+    return "botty" if botty_profile_exists() else None
+
+
+def hermes_profile_args() -> List[str]:
+    """`-p botty` when the profile exists, [] (Hermes default) when it does not."""
+    return ["-p", "botty"] if botty_profile_exists() else []
+
+
+def _effective_hermes_state_db() -> Path:
+    return HERMES_STATE_DB if botty_profile_exists() else HERMES_DIR / "state.db"
+
+
+def _effective_hermes_config_file() -> Path:
+    return HERMES_CONFIG_FILE if botty_profile_exists() else HERMES_DIR / "config.yaml"
+
+
+def strip_hermes_profile_args(argv: List[str]) -> List[str]:
+    """Drop the `-p botty` pair from a hermes argv list (default-profile retry)."""
+    out: List[str] = []
+    skip_next = False
+    for token in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "-p":
+            skip_next = True
+            continue
+        out.append(token)
+    return out
+
+
+def _hermes_profile_failure(run: Dict[str, Any]) -> bool:
+    """True when a hermes run died on the botty profile before producing output.
+
+    Only startup-class failures qualify — the process never spawned, Hermes
+    complained about the profile, or it was terminated by a signal with no
+    output — so the retry on the default profile cannot re-execute a turn
+    that already ran. A timeout keeps its own path (work may have happened).
+    """
+    if run.get("stdout") or run.get("timed_out"):
+        return False
+    if not run.get("spawned"):
+        return True
+    text = ((run.get("stderr") or "") + (run.get("stdout") or "")
+            + (run.get("error") or "")).lower()
+    if "profile" in text:
+        return True
+    returncode = run.get("returncode")
+    return isinstance(returncode, int) and returncode < 0
+
+
 def hermes_session_exists(name: str) -> bool:
     """True when a session titled `name` exists in the botty profile ledger.
 
@@ -569,7 +644,7 @@ def hermes_session_exists(name: str) -> bool:
     try:
         import sqlite3
 
-        uri = f"file:{HERMES_BOTTY_STATE_DB}?mode=ro"
+        uri = f"file:{_effective_hermes_state_db()}?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=2)
         try:
             row = con.execute(
@@ -637,7 +712,28 @@ OPENCODE_CONFIG_FILE = Path.home() / ".config" / "opencode" / "opencode.json"
 OPENCODE_AUTH_FILE = Path.home() / ".local" / "share" / "opencode" / "auth.json"
 OPENCODE_MODELS_CACHE = Path.home() / ".cache" / "opencode" / "models.json"
 
-ENGINE_IDS = ("hermes", "omp", "opencode", "pi", "claude", "codex")
+ENGINE_IDS = ("omarchy-default", "hermes", "omp", "opencode", "pi", "claude", "codex")
+
+# Pseudo-engine: follow Omarchy's own default coding agent
+# (~/.config/omarchy/defaults/agent, set via `omarchy default agent`) instead
+# of pinning Botty to one engine. Omarchy ids that Botty can actually run map
+# 1:1 (the binary name is the omarchy id for each); anything else Omarchy
+# offers (grok, cursor-agent, local, ...) has no Botty runner and falls back
+# to Hermes, exactly like a missing botty profile falls back to the default
+# Hermes profile.
+OMARCHY_DEFAULT_ENGINE_ID = "omarchy-default"
+OMARCHY_DEFAULT_AGENT_FILE = Path.home() / ".config" / "omarchy" / "defaults" / "agent"
+OMARCHY_AGENT_TO_ENGINE = {
+    "hermes": "hermes",
+    "omp": "omp", "oh-my-pi": "omp",
+    "opencode": "opencode", "open-code": "opencode",
+    "pi": "pi",
+    "claude": "claude", "claude-code": "claude",
+    "codex": "codex",
+}
+# Agents Botty may promote to the Omarchy default from Settings. Ids are
+# Omarchy's canonical ones (== binary name == Botty engine id for this set).
+OMARCHY_DEFAULTABLE_AGENTS = ("hermes", "omp", "opencode", "pi", "claude", "codex")
 ENGINE_NAMES = {
     "hermes": "Hermes (Botty)", "omp": "OMP (Oh My Pi)",
     "opencode": "OpenCode", "pi": "Pi",
@@ -2101,7 +2197,7 @@ def inspect_file(filepath: str) -> Dict[str, Any]:
 # ── Configuration, Sandboxing & Notifications ─────────────────────────────────
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "agent_engine": "hermes",
+    "agent_engine": "omarchy-default",
     "engine_models": {},
     "sandbox_mode": True,
     "request_timeout_seconds": DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -2114,7 +2210,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 def get_config() -> Dict[str, Any]:
-    cfg = load_json_file(CONFIG_FILE, DEFAULT_CONFIG)
+    # Deep copy: load_json_file returns DEFAULT_CONFIG itself when the file is
+    # absent, and callers mutate the result (agent_engine, notifications).
+    # Handing out the shared dict let one caller's write become everyone's
+    # default for the life of the process.
+    cfg = copy.deepcopy(load_json_file(CONFIG_FILE, DEFAULT_CONFIG))
     if "sandbox_mode" not in cfg:
         cfg["sandbox_mode"] = True
     if "notifications" not in cfg or not isinstance(cfg["notifications"], dict):
@@ -2149,10 +2249,11 @@ def hermes_approval_enforcement() -> Dict[str, Any]:
         "effective": "enforced",
     }
     try:
-        if not HERMES_CONFIG_FILE.exists():
+        config_file = _effective_hermes_config_file()
+        if not config_file.exists():
             # No profile config → Hermes defaults apply (deny). Nothing to report.
             return result
-        text = HERMES_CONFIG_FILE.read_text(encoding="utf-8", errors="replace")
+        text = config_file.read_text(encoding="utf-8", errors="replace")
     except Exception:
         # Readable-to-Hermes but not to us is a state we cannot verify: say so
         # instead of claiming a boundary we never read.
@@ -2245,7 +2346,7 @@ def get_sandbox_status() -> Dict[str, Any]:
     mode = get_sandbox_mode()
     enforcement = hermes_approval_enforcement() if mode else {"effective": "off"}
     try:
-        active_engine = get_active_engine()
+        active_engine = resolve_engine(get_active_engine())
     except Exception:
         active_engine = "unknown"
     return {
@@ -2411,8 +2512,63 @@ def send_system_notification(event_type: str, title: str, message: str, urgency:
 # ── Agent Engines & Models ────────────────────────────────────────────────────
 
 def get_active_engine() -> str:
+    """The configured Botty engine id (may be the omarchy-default pseudo-engine)."""
     cfg = get_config()
-    return cfg.get("agent_engine", "hermes")
+    return cfg.get("agent_engine", OMARCHY_DEFAULT_ENGINE_ID)
+
+
+def get_omarchy_default_agent() -> Optional[str]:
+    """Omarchy's default coding agent id, or None when unset/unreadable."""
+    try:
+        text = OMARCHY_DEFAULT_AGENT_FILE.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    first = text.splitlines()[0].strip() if text.splitlines() else ""
+    return first if re.fullmatch(r"[a-z0-9][a-z0-9-]*", first) else None
+
+
+def resolve_engine(engine: Optional[str] = None) -> str:
+    """Map a configured engine id to the concrete runner Botty will spawn.
+
+    The omarchy-default pseudo-engine resolves through Omarchy's default
+    agent file; an unset or Botty-unsupported Omarchy default falls back to
+    Hermes (which itself falls back to the default profile when the botty
+    profile is missing).
+    """
+    eng = engine or get_active_engine()
+    if eng != OMARCHY_DEFAULT_ENGINE_ID:
+        return eng
+    return OMARCHY_AGENT_TO_ENGINE.get(get_omarchy_default_agent() or "", "hermes")
+
+
+def set_omarchy_default_agent(agent_id: str) -> Dict[str, Any]:
+    """Make `agent_id` Omarchy's default coding agent (Settings action).
+
+    Goes through Omarchy's own `omarchy-default-agent --select`, never by
+    writing the defaults file directly. Only installed, Botty-runnable
+    agents qualify: `--select` on a missing agent would otherwise open a
+    floating-terminal installer, which a widget button must never trigger.
+    """
+    if agent_id not in OMARCHY_DEFAULTABLE_AGENTS:
+        return {"ok": False,
+                "error": f"Botty can only make these Omarchy defaults: {', '.join(OMARCHY_DEFAULTABLE_AGENTS)}"}
+    if not shutil.which(agent_id):
+        return {"ok": False, "error": f"'{agent_id}' is not installed on this machine."}
+    if not shutil.which("omarchy-default-agent"):
+        return {"ok": False, "error": "omarchy-default-agent not found; cannot change the Omarchy default."}
+    run = run_bounded_process(
+        ["omarchy-default-agent", "--select", agent_id],
+        timeout_s=30,
+        max_output_chars=AGENT_OUTPUT_CAP_CHARS,
+    )
+    if not (run.get("ok") and run.get("returncode") == 0):
+        err = cap_text(redact_secrets((run.get("stderr") or run.get("error") or "").strip()), 500)
+        return {"ok": False, "error": err or f"omarchy-default-agent failed (code {run.get('returncode')})."}
+    if get_omarchy_default_agent() != agent_id:
+        return {"ok": False, "error": "Omarchy did not record the new default agent."}
+    append_botty_log(f"OMARCHY DEFAULT AGENT set to {agent_id} (via Botty Settings)")
+    return {"ok": True, "omarchy_default_agent": agent_id,
+            "resolved_engine": resolve_engine(OMARCHY_DEFAULT_ENGINE_ID)}
 
 def set_active_engine(engine: str) -> Dict[str, Any]:
     valid = list(ENGINE_IDS)
@@ -2424,11 +2580,20 @@ def set_active_engine(engine: str) -> Dict[str, Any]:
     
     current_model = get_active_model_for_engine(engine)
     set_status(get_status().get("state", "idle"), headline=f"Agent: {engine.upper()} ({current_model.get('model', '')})")
-    return {"ok": True, "active_engine": engine, "active_model": current_model.get("model", ""), "active_provider": current_model.get("provider", "")}
+    return {"ok": True, "active_engine": engine, "resolved_engine": resolve_engine(engine),
+            "active_model": current_model.get("model", ""), "active_provider": current_model.get("provider", "")}
 
 def get_agent_engines() -> Dict[str, Any]:
     current_engine = get_active_engine()
     engines = [
+        {
+            "id": OMARCHY_DEFAULT_ENGINE_ID,
+            "name": f"Omarchy default ({resolve_engine(OMARCHY_DEFAULT_ENGINE_ID)})",
+            "desc": "Follow Omarchy's default coding agent (~/.config/omarchy/defaults/agent)",
+            "icon": "󰘚",
+            "available": bool(shutil.which(resolve_engine(OMARCHY_DEFAULT_ENGINE_ID)))
+                          or bool(shutil.which("omarchy-default-agent"))
+        },
         {
             "id": "hermes",
             "name": "Hermes (Botty)",
@@ -2475,6 +2640,8 @@ def get_agent_engines() -> Dict[str, Any]:
     return {
         "ok": True,
         "active_engine": current_engine,
+        "omarchy_default_agent": get_omarchy_default_agent() or "",
+        "resolved_engine": resolve_engine(current_engine),
         "engines": engines
     }
 
@@ -2645,16 +2812,17 @@ def _update_hermes_config_model(content: str, model_id: str, provider_id: str) -
 
 
 def get_active_model_for_engine(engine: Optional[str] = None) -> Dict[str, str]:
-    eng = engine or get_active_engine()
+    eng = resolve_engine(engine)
     cfg = load_json_file(CONFIG_FILE, {})
     engine_models = cfg.get("engine_models", {})
 
     if eng == "hermes":
         fallback = engine_models.get("hermes", {"model": "ox-alpha-free", "provider": "opencode-go"})
-        if not HERMES_CONFIG_FILE.exists():
+        config_file = _effective_hermes_config_file()
+        if not config_file.exists():
             return {"model": fallback.get("model", "ox-alpha-free"), "provider": fallback.get("provider", "opencode-go")}
         try:
-            with open(HERMES_CONFIG_FILE, "r", encoding="utf-8") as f:
+            with open(config_file, "r", encoding="utf-8") as f:
                 content = f.read()
             model, provider = _parse_hermes_model_block(content)
             return {
@@ -2711,6 +2879,7 @@ def get_status() -> Dict[str, Any]:
         "last_answer": "",
         "last_error": "",
         "active_engine": active_eng,
+        "hermes_profile": effective_hermes_profile() or "default",
         "active_model": active_m.get("model", "ox-alpha-free"),
         "active_provider": active_m.get("provider", "opencode-go"),
         "session_turns": 0,
@@ -2734,6 +2903,9 @@ def get_status() -> Dict[str, Any]:
         status["pending_proposals"] = 0
         status["approved_proposals"] = 0
     status["sandbox_mode"] = get_sandbox_mode()
+    status["omarchy_default_agent"] = get_omarchy_default_agent() or ""
+    status["resolved_engine"] = resolve_engine(active_eng)
+    status["hermes_profile"] = effective_hermes_profile() or "default"
     status["hermes_enforcement"] = hermes_approval_enforcement().get("effective", "enforced")
     # Exposed so the widget's process watchdog can stay above this budget: if the
     # UI kills the wrapper first, the backend never gets to kill the engine group.
@@ -2769,6 +2941,8 @@ def set_status(state: str, headline: str = "", last_query: str = "", last_answer
     active_eng = get_active_engine()
     active_m = get_active_model_for_engine(active_eng)
     current["active_engine"] = active_eng
+    current["omarchy_default_agent"] = get_omarchy_default_agent() or ""
+    current["resolved_engine"] = resolve_engine(active_eng)
     current["active_model"] = active_m.get("model", "")
     current["active_provider"] = active_m.get("provider", "")
     current["memory_count"] = count_memories()
@@ -3878,11 +4052,12 @@ def reset_hermes_session(session_name: str = "botty-widget") -> Dict[str, Any]:
     Hermes will create a fresh, clean session on the next --continue botty-widget --create-if-missing,
     avoiding 100k+ token context bloat while keeping SQLite historical records intact.
     """
-    if not HERMES_STATE_DB.exists():
+    state_db = _effective_hermes_state_db()
+    if not state_db.exists():
         return {"ok": True, "reset": False, "reason": "No state.db"}
     try:
         import sqlite3
-        con = sqlite3.connect(str(HERMES_STATE_DB), timeout=5.0)
+        con = sqlite3.connect(str(state_db), timeout=5.0)
         cur = con.cursor()
         now_ts = int(time.time())
         cur.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sessions'")
@@ -3951,9 +4126,10 @@ def hermes_session_has_preamble(session_name: str = HERMES_SESSION_NAME, lookbac
     the preamble anyway — losing the directive is worse than a few hundred tokens.
     """
     try:
-        if not HERMES_STATE_DB.exists():
+        state_db = _effective_hermes_state_db()
+        if not state_db.exists():
             return False
-        con = sqlite3.connect(f"file:{HERMES_STATE_DB}?mode=ro", uri=True, timeout=1.0)
+        con = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=1.0)
         try:
             cur = con.cursor()
             where_extra = _session_messages_filter(cur)
@@ -5024,7 +5200,7 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
         prompt_parts.append(user_query)
     final_prompt = "\n".join(prompt_parts)
 
-    engine = get_active_engine()
+    engine = resolve_engine(get_active_engine())
     active_m = get_active_model_for_engine(engine)
     if approved_scope:
         # An approved run follows the engine that produced the card, not a
@@ -5180,7 +5356,7 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
             approved_session = f"botty-approved-{int(time.time())}-{os.urandom(3).hex()}"
             cmd = [
                 "hermes",
-                "-p", "botty",
+                *hermes_profile_args(),
                 "chat",
                 "-Q",
                 "--query-file", str(query_tmp),
@@ -5192,7 +5368,7 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
             is_resume = hermes_session_exists(HERMES_SESSION_NAME)
             cmd = [
                 "hermes",
-                "-p", "botty",
+                *hermes_profile_args(),
                 "chat",
                 "-Q",
                 "--query-file", str(query_tmp),
@@ -5254,6 +5430,30 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     # Did any attempt actually produce output? That, not the shape of the last
     # dict, is what decides whether the card may be handed back.
     ran_output = bool(run.get("stdout"))
+    # Profile fallback: the botty profile existed at lookup time but Hermes
+    # died on it before producing output (profile removed, process terminated).
+    # Nothing executed yet, so replay the same prompt on the default profile.
+    if (
+        engine == "hermes"
+        and not ran_output
+        and "-p" in cmd
+        and _hermes_profile_failure(run)
+    ):
+        append_botty_log("HERMES PROFILE botty unavailable; retrying on default profile")
+        cmd = strip_hermes_profile_args(cmd)
+        try:
+            run = run_bounded_process(
+                cmd,
+                timeout_s=request_timeout_seconds,
+                stdin_text=stdin_text,
+                max_output_chars=AGENT_OUTPUT_CAP_CHARS,
+            )
+        except Exception:
+            # Same rule as the first spawn: it raised, so nothing was created.
+            if approval_claimed and not ran_output:
+                _unclaim_approved_proposal(str(approve_id))
+            raise
+        ran_output = bool(run.get("stdout"))
     # Safety net (race-free): if the session was created between our ledger
     # check and the spawn, the resume above fails validation before any LLM
     # call. Strip the creation flags and run once more — no token cost, and only
@@ -5603,7 +5803,7 @@ def _hermes_subscription_provider_ids() -> set:
 
 def get_dynamic_engine_models(engine_name: Optional[str] = None) -> Dict[str, Any]:
     """Returns dynamic provider and model choices checked strictly against each agent's real config."""
-    engine = engine_name or get_active_engine()
+    engine = resolve_engine(engine_name or get_active_engine())
     active_m = get_active_model_for_engine(engine)
 
     if engine == "hermes":
@@ -5649,9 +5849,10 @@ def get_dynamic_engine_models(engine_name: Optional[str] = None) -> Dict[str, An
         if "DEEPINFRA_API_KEY" in env_vars:
             active_provider_ids.add("deepinfra")
 
-        if HERMES_CONFIG_FILE.exists():
+        _cfg_file = _effective_hermes_config_file()
+        if _cfg_file.exists():
             try:
-                cfg_text = HERMES_CONFIG_FILE.read_text(encoding="utf-8")
+                cfg_text = _cfg_file.read_text(encoding="utf-8")
                 if re.search(r"(?m)^\s*ollama\s*:", cfg_text):
                     active_provider_ids.add("ollama")
             except Exception:
@@ -5948,7 +6149,7 @@ def set_model(model_id: str, provider_id: Optional[str] = None, engine_name: Opt
         return {"ok": False, "error": "Invalid model id."}
     if engine_name is not None and not _valid_engine_id(engine_name):
         return {"ok": False, "error": "Invalid engine id."}
-    engine = engine_name or get_active_engine()
+    engine = resolve_engine(engine_name or get_active_engine())
     cfg = load_json_file(CONFIG_FILE, {"agent_engine": engine, "engine_models": {}})
     if "engine_models" not in cfg:
         cfg["engine_models"] = {}
@@ -5964,9 +6165,10 @@ def set_model(model_id: str, provider_id: Optional[str] = None, engine_name: Opt
     cfg["engine_models"][engine] = {"model": model_id, "provider": provider_id}
 
     if engine == "hermes":
-        if HERMES_CONFIG_FILE.exists():
+        config_file = _effective_hermes_config_file()
+        if config_file.exists():
             try:
-                content = HERMES_CONFIG_FILE.read_text(encoding="utf-8")
+                content = config_file.read_text(encoding="utf-8")
                 new_content = _update_hermes_config_model(content, model_id, provider_id)
             except Exception as e:
                 return {"ok": False, "error": f"Failed to set Hermes model: {str(e)}"}
@@ -5974,7 +6176,7 @@ def set_model(model_id: str, provider_id: Optional[str] = None, engine_name: Opt
             if problem:
                 return {"ok": False,
                         "error": f"Refusing to write an unusable profile config: {problem}"}
-            HERMES_CONFIG_FILE.write_text(new_content, encoding="utf-8")
+            config_file.write_text(new_content, encoding="utf-8")
     elif engine == "omp":
         if OMP_CONFIG_FILE.exists():
             try:
@@ -6675,7 +6877,7 @@ def _distill_and_compact_locked(force: bool, preserve_tail: Optional[int],
         f"{conv_text}"
     )
 
-    engine = get_active_engine()
+    engine = resolve_engine(get_active_engine())
     # Security (H2b): same gate as ask() — distillation spawns a fully capable
     # agent, and the omp/claude/codex branches have no approval gate. While
     # sandboxed, force Hermes (approval-gated); if Hermes is unavailable the
@@ -6714,7 +6916,7 @@ def _distill_and_compact_locked(force: bool, preserve_tail: Optional[int],
             stdin_text = distillation_prompt
         else:
             # Hermes one-shot via stdin (`--query-file -` reads stdin), not -z argv.
-            cmd = ["hermes", "-p", "botty", "chat", "-Q", "--query-file", "-", "--run-budget", "60"]
+            cmd = ["hermes", *hermes_profile_args(), "chat", "-Q", "--query-file", "-", "--run-budget", "60"]
             stdin_text = distillation_prompt
             active_m = get_active_model_for_engine("hermes")
             m_name = active_m.get("model")
@@ -7078,6 +7280,8 @@ def main():
     subparsers.add_parser("engines", help="List available agent engines")
     set_e = subparsers.add_parser("set-engine", help="Set active agent engine (hermes, omp, claude, codex)")
     set_e.add_argument("engine", help="Engine name")
+    set_od = subparsers.add_parser("set-omarchy-default", help="Make an agent Omarchy's default coding agent")
+    set_od.add_argument("agent", help="Omarchy agent id (hermes, omp, opencode, pi, claude, codex)")
 
     subparsers.add_parser("vault-status", help="Get local AES-256 vault status")
     subparsers.add_parser("vault-backup", help="Create encrypted vault snapshot")
@@ -7214,6 +7418,8 @@ def main():
         print(json.dumps(get_agent_engines(), ensure_ascii=False))
     elif args.command == "set-engine":
         print(json.dumps(set_active_engine(args.engine), ensure_ascii=False))
+    elif args.command == "set-omarchy-default":
+        print(json.dumps(set_omarchy_default_agent(args.agent), ensure_ascii=False))
     elif args.command == "vault-status":
         print(json.dumps(get_vault_security_info(), ensure_ascii=False))
     elif args.command == "vault-backup":

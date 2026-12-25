@@ -240,7 +240,6 @@ Panel {
   property var modelsCatalog: ({ providers: [] })
   property var enginesData: ({ engines: [] })
   property string selectedProviderId: "opencode-go"
-  property string modelSearchFilter: ""
 
   property var memoriesData: []
   property var skillsData: []
@@ -801,6 +800,16 @@ Panel {
     root.rawStatus.active_engine = engineId
     setEngineProc.command = ["python3", root.scriptPath(), "set-engine", engineId]
     setEngineProc.running = true
+  }
+
+  // Promote the currently resolved engine to Omarchy's default coding agent.
+  // The backend allowlists installed agents only; the status poll picks up
+  // the new default within a refresh cycle.
+  function makeOmarchyDefault() {
+    var resolved = root.rawStatus.resolved_engine || ""
+    if (resolved === "") return
+    omarchyDefaultProc.command = ["python3", root.scriptPath(), "set-omarchy-default", resolved]
+    omarchyDefaultProc.running = true
   }
 
   function selectModel(modelId, providerId) {
@@ -1474,6 +1483,19 @@ Panel {
 
   Process {
     onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
+    id: omarchyDefaultProc
+    stdout: StdioCollector {
+      waitForEnd: false
+      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(omarchyDefaultProc) }
+      onStreamFinished: {
+        root.fetchStatus()
+        if (!enginesProc.running) enginesProc.running = true
+      }
+    }
+  }
+
+  Process {
+    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
     id: modelsProc
     command: ["python3", root.scriptPath(), "models", "--engine", (root.rawStatus.active_engine || "hermes")]
     stdout: StdioCollector {
@@ -2040,9 +2062,7 @@ Panel {
       // query from a view the user was not looking at.
       blocked: (root.opened && root.currentView === "chat" && promptInput && promptInput.activeFocus)
         || (root.opened && root.currentView === "memories" && newMemLoader.item && newMemLoader.item.inputActiveFocus)
-        || (root.opened && root.currentView === "settings"
-            && settingsViewItem.settingsTab === "models"
-            && modelSearchLoader.item && modelSearchLoader.item.activeFocus)
+        || (root.opened && root.currentView === "settings" && modelDropdown.popupOpen)
 
       onMoveRequested: function(dx, dy) {
         if (root.currentView === "chat" && dy !== 0) {
@@ -2056,10 +2076,6 @@ Panel {
         if (root.opened && root.currentView === "chat" && promptInput) {
           root.focusPrompt()
           promptInput.text = promptInput.text + t
-        } else if (root.currentView === "settings"
-                   && settingsViewItem.settingsTab === "models" && modelSearchLoader.item) {
-          modelSearchLoader.item.forceActiveFocus()
-          modelSearchLoader.item.text = modelSearchLoader.item.text + t
         }
       }
 
@@ -2127,23 +2143,6 @@ Panel {
               }
             }
 
-            Rectangle {
-              radius: Style.space(4)
-              color: root.alpha(root.foreground, 0.08)
-              implicitWidth: engineText.implicitWidth + Style.space(8)
-              implicitHeight: engineText.implicitHeight + Style.space(3)
-
-              Text {
-                id: engineText
-                anchors.centerIn: parent
-                text: String(root.rawStatus.active_engine || "hermes").toUpperCase()
-                textFormat: Text.PlainText
-                font.family: root.fontFamily
-                font.pixelSize: Style.space(9)
-                font.bold: true
-                color: root.accent
-              }
-            }
           }
 
           Text {
@@ -2278,10 +2277,14 @@ Panel {
               boundsBehavior: Flickable.StopAtBounds
               flickableDirection: Flickable.VerticalFlick
 
-              ScrollBar.vertical: ScrollBar {
+              ScrollBar.vertical: ThemedScrollBar {
                 id: chatVerticalScrollBar
                 policy: ScrollBar.AsNeeded
                 active: true
+                // Slightly outside the Flickable's right edge (inside the
+                // panel gutter) so the thumb never sits on top of text.
+                anchors.right: parent.right
+                anchors.rightMargin: -Style.space(4)
               }
 
               // Follow the tail while pinned: safe here because setting
@@ -2351,111 +2354,46 @@ Panel {
                 width: chatFlick.width
                 spacing: Style.space(10)
 
-                // Compact history header: paging controls for older messages.
-                BorderSurface {
+                // Older-message paging: one quiet row, no card.
+                RowLayout {
                   visible: root.chatTotalMessages() > 10
                   width: chatCol.width
-                  implicitHeight: historyHeadCol.implicitHeight + Style.space(16)
-                  radius: Style.space(8)
-                  color: root.alpha(root.foreground, 0.04)
-                  borderSpec: Border.controlSpec("normal", root.alpha(root.foreground, 0.12), root.accent)
+                  spacing: Style.space(6)
 
-                  ColumnLayout {
-                    id: historyHeadCol
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.margins: Style.space(8)
-                    spacing: Style.space(6)
-
-                    Text {
-                      textFormat: Text.PlainText
-                      visible: root.chatHiddenCount() > 0
-                      text: root.chatHiddenCount() + " older messages"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
-                      color: root.muted
-                    }
-
-                    RowLayout {
-                      spacing: Style.space(6)
-
-                      BorderSurface {
-                        visible: root.chatHiddenCount() > 0
-                        implicitWidth: pillMoreText.implicitWidth + Style.space(16)
-                        implicitHeight: Style.space(22)
-                        radius: Style.space(11)
-                        color: pillMoreMouse.containsMouse ? root.accent : root.alpha(root.accent, 0.12)
-                        borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.4), root.accent)
-                        Text {
-                          textFormat: Text.PlainText
-                          id: pillMoreText
-                          anchors.centerIn: parent
-                          text: "+ Show 20 more"
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.space(10)
-                          color: pillMoreMouse.containsMouse ? Commons.Color.background : root.foreground
-                        }
-                        MouseArea {
-                          id: pillMoreMouse
-                          anchors.fill: parent
-                          hoverEnabled: true
-                          cursorShape: Qt.PointingHandCursor
-                          onClicked: root.chatShowMore()
-                        }
-                      }
-
-                      BorderSurface {
-                        visible: root.chatHiddenCount() > 0
-                        implicitWidth: pillAllText.implicitWidth + Style.space(16)
-                        implicitHeight: Style.space(22)
-                        radius: Style.space(11)
-                        color: pillAllMouse.containsMouse ? root.accent : root.alpha(root.accent, 0.12)
-                        borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.4), root.accent)
-                        Text {
-                          textFormat: Text.PlainText
-                          id: pillAllText
-                          anchors.centerIn: parent
-                          text: "Show all"
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.space(10)
-                          color: pillAllMouse.containsMouse ? Commons.Color.background : root.foreground
-                        }
-                        MouseArea {
-                          id: pillAllMouse
-                          anchors.fill: parent
-                          hoverEnabled: true
-                          cursorShape: Qt.PointingHandCursor
-                          onClicked: root.chatShowAllFn()
-                        }
-                      }
-
-                      BorderSurface {
-                        visible: root.chatHiddenCount() === 0 && root.chatTotalMessages() > 10
-                        implicitWidth: pillCollapseText.implicitWidth + Style.space(16)
-                        implicitHeight: Style.space(22)
-                        radius: Style.space(11)
-                        color: pillCollapseMouse.containsMouse ? root.accent : root.alpha(root.foreground, 0.12)
-                        borderSpec: Border.controlSpec("normal", root.alpha(root.foreground, 0.25), root.accent)
-                        Text {
-                          textFormat: Text.PlainText
-                          id: pillCollapseText
-                          anchors.centerIn: parent
-                          text: "Collapse to recent"
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.space(10)
-                          color: pillCollapseMouse.containsMouse ? Commons.Color.background : root.foreground
-                        }
-                        MouseArea {
-                          id: pillCollapseMouse
-                          anchors.fill: parent
-                          hoverEnabled: true
-                          cursorShape: Qt.PointingHandCursor
-                          onClicked: root.chatCollapseRecent()
-                        }
-                      }
-                    }
+                  Text {
+                    textFormat: Text.PlainText
+                    visible: root.chatHiddenCount() > 0
+                    text: root.chatHiddenCount() + " older messages"
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    color: root.muted
                   }
+
+                  Button {
+                    visible: root.chatHiddenCount() > 0
+                    text: "+ 20 more"
+                    fontSize: Style.space(10)
+                    implicitHeight: Style.space(22)
+                    onClicked: root.chatShowMore()
+                  }
+
+                  Button {
+                    visible: root.chatHiddenCount() > 0
+                    text: "Show all"
+                    fontSize: Style.space(10)
+                    implicitHeight: Style.space(22)
+                    onClicked: root.chatShowAllFn()
+                  }
+
+                  Button {
+                    visible: root.chatHiddenCount() === 0
+                    text: "Collapse to recent"
+                    fontSize: Style.space(10)
+                    implicitHeight: Style.space(22)
+                    onClicked: root.chatCollapseRecent()
+                  }
+
+                  Item { Layout.fillWidth: true }
                 }
 
                 Repeater {
@@ -2471,18 +2409,6 @@ Panel {
                 readonly property var blocks: Model.parseBlocks(modelData.content || "")
                 readonly property var attachments: modelData.attachments || []
                 readonly property var actions: modelData.actions || []
-                readonly property string assistantModel: {
-                  if (modelData.model && String(modelData.model).trim().length > 0) {
-                    return String(modelData.model).trim()
-                  }
-                  return String(root.rawStatus.active_model || "ox-alpha-free")
-                }
-                readonly property string assistantEngine: {
-                  if (modelData.engine && String(modelData.engine).trim().length > 0) {
-                    return String(modelData.engine).trim()
-                  }
-                  return String(root.rawStatus.active_engine || "hermes")
-                }
 
                 BorderSurface {
                   id: msgCard
@@ -2518,127 +2444,7 @@ Panel {
                         color: isSummary ? root.foreground : (isUser ? root.accent : root.foreground)
                       }
 
-                      // Agent badge for assistant answers
-                      BorderSurface {
-                        id: agentBadge
-                        visible: !isUser && !isSummary && Boolean(assistantEngine.length > 0)
-                        readonly property var agInfo: Model.agentLogoInfo(assistantEngine)
-                        implicitHeight: Style.space(19)
-                        implicitWidth: agRow.implicitWidth + Style.space(10)
-                        radius: Style.space(4)
-                        color: root.alpha(agInfo.color, 0.08)
-                        borderSpec: Border.controlSpec("normal", root.alpha(agInfo.color, 0.22), agInfo.color)
-
-                        Row {
-                          id: agRow
-                          anchors.centerIn: parent
-                          spacing: Style.space(4)
-
-                          Item {
-                            width: Style.space(11)
-                            height: Style.space(11)
-                            anchors.verticalCenter: parent.verticalCenter
-
-                            Image {
-                              id: agLogoImg
-                              anchors.fill: parent
-                              source: (agentBadge.agInfo && agentBadge.agInfo.svg) ? Qt.resolvedUrl(agentBadge.agInfo.svg) : ""
-                              sourceSize.width: Style.space(22)
-                              sourceSize.height: Style.space(22)
-                              fillMode: Image.PreserveAspectFit
-                              visible: status === Image.Ready
-                            }
-
-                            Text {
-                              textFormat: Text.PlainText
-                              anchors.centerIn: parent
-                              visible: agLogoImg.status !== Image.Ready
-                              text: (agentBadge.agInfo && agentBadge.agInfo.fallbackIcon) ? agentBadge.agInfo.fallbackIcon : "󱚣"
-                              font.family: root.fontFamily
-                              font.pixelSize: Style.space(9)
-                              color: agentBadge.agInfo.color
-                            }
-                          }
-
-                          Text {
-                            textFormat: Text.PlainText
-                            text: agentBadge.agInfo.name || "Agent"
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.space(9)
-                            font.bold: true
-                            color: root.foreground
-                            anchors.verticalCenter: parent.verticalCenter
-                          }
-                        }
-                      }
-
-                      // Model badge for assistant answers
-                      BorderSurface {
-                        id: modelBadge
-                        visible: !isUser && Boolean(assistantModel.length > 0)
-                        readonly property var logoInfo: Model.modelLogoInfo(assistantModel, assistantEngine)
-                        implicitHeight: Style.space(19)
-                        implicitWidth: badgeRow.implicitWidth + Style.space(10)
-                        radius: Style.space(4)
-                        color: root.alpha(logoInfo.color || root.accent, 0.08)
-                        borderSpec: Border.controlSpec("normal", root.alpha(logoInfo.color || root.accent, 0.22), logoInfo.color || root.accent)
-
-                        Row {
-                          id: badgeRow
-                          anchors.centerIn: parent
-                          spacing: Style.space(4)
-
-                          // Logo / Icon
-                          Item {
-                            width: Style.space(11)
-                            height: Style.space(11)
-                            anchors.verticalCenter: parent.verticalCenter
-
-                            Image {
-                              id: badgeLogoImg
-                              anchors.fill: parent
-                              source: (modelBadge.logoInfo && modelBadge.logoInfo.svg) ? Qt.resolvedUrl(modelBadge.logoInfo.svg) : ""
-                              sourceSize.width: Style.space(22)
-                              sourceSize.height: Style.space(22)
-                              fillMode: Image.PreserveAspectFit
-                              visible: status === Image.Ready
-                            }
-
-                            Text {
-                              textFormat: Text.PlainText
-                              anchors.centerIn: parent
-                              visible: badgeLogoImg.status !== Image.Ready
-                              text: (modelBadge.logoInfo && modelBadge.logoInfo.fallbackIcon) ? modelBadge.logoInfo.fallbackIcon : "󰚩"
-                              font.family: root.fontFamily
-                              font.pixelSize: Style.space(9)
-                              color: (modelBadge.logoInfo && modelBadge.logoInfo.color) ? modelBadge.logoInfo.color : root.accent
-                            }
-                          }
-
-                          // Model Name Label
-                          Text {
-                            textFormat: Text.PlainText
-                            text: Model.cleanModelName(assistantModel)
-                            font.family: "JetBrainsMono Nerd Font"
-                            font.pixelSize: Style.space(9)
-                            font.bold: true
-                            color: root.foreground
-                            anchors.verticalCenter: parent.verticalCenter
-                          }
-                        }
-                      }
-
                       Item { Layout.fillWidth: true }
-
-                      Button {
-                        visible: isUser
-                        iconText: "󰆏"
-                        tooltipText: "Copy question"
-                        implicitHeight: Style.space(20)
-                        implicitWidth: Style.space(20)
-                        fontSize: Style.space(9)
-                        onClicked: root.copyText(modelData.content)
-                      }
 
                       Text {
                         textFormat: Text.PlainText
@@ -3189,7 +2995,6 @@ Panel {
                       }
                     }
 
-                    // Assistant Action Buttons
                     RowLayout {
                       visible: !isUser
                       Layout.fillWidth: true
@@ -3199,29 +3004,11 @@ Panel {
                       Item { Layout.fillWidth: true }
 
                       Button {
-                        iconText: "󰈙"
-                        text: "Log"
-                        tooltipText: "Inspect raw response, thinking blocks & traces for this turn"
-                        fontSize: Style.space(10)
-                        implicitHeight: Style.space(22)
-                        onClicked: root.showSpecificLog(modelData)
-                      }
-
-                      Button {
                         iconText: "󰆏"
                         text: "Copy"
                         fontSize: Style.space(10)
                         implicitHeight: Style.space(22)
                         onClicked: root.copyText(modelData.content)
-                      }
-
-                      Button {
-                        iconText: "󰋚"
-                        text: "Save Fact"
-                        tooltipText: "Stage this answer excerpt as a memory proposal for review"
-                        fontSize: Style.space(10)
-                        implicitHeight: Style.space(22)
-                        onClicked: root.addMemoryNow(modelData.content, false, true)
                       }
                     }
                   }
@@ -3567,269 +3354,451 @@ Panel {
             }
           }
 
-          // Prompt & Context Controls
-          ColumnLayout {
+          // Composer: action toolbar and input in ONE bordered surface.
+          // The actions are not tabs sitting above the field — they are a
+          // toolbar row INSIDE the field's outline, separated by a hairline.
+          // Connection is structural: same surface, same radius, same
+          // width, so nothing can drift or overflow. Chips are icon-only at
+          // rest; hover scales the icon and springs the label out (driven by
+          // MouseArea.containsMouse, the real hover signal); toggled-on
+          // actions fill like any selected kit control.
+          BorderSurface {
+            id: promptInputContainer
             Layout.fillWidth: true
-            spacing: Style.space(6)
+            radius: Style.cornerRadius
+            color: Style.controlFill(promptInput.activeFocus, promptInput.hovered, root.foreground, root.accent)
+            borderSpec: Border.controlSpec(promptInput.activeFocus ? "focus" : (promptInput.hovered ? "hover-cursor" : "normal"), root.foreground, root.accent)
+            implicitHeight: composerColumn.implicitHeight
 
-            // Reorganized Input Row: [+] [󰘦 Situation] [󰄀 Screen] [Text Field] [Mic 󰍬] [Send 󰒭]
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: Style.space(6)
+            ColumnLayout {
+              id: composerColumn
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              spacing: 0
 
-              // 1. Consolidated [+] Attachment Button (File, Image, Document, Code)
-              Button {
-                id: attachBtn
-                enabled: !root.isProcessing
-                iconText: "󰐕"
-                tooltipText: "Attach file, document, code, or image (Right-click: paste clipboard image)"
-                implicitHeight: Style.space(32)
-                implicitWidth: Style.space(32)
-                Layout.alignment: Qt.AlignBottom
-                fontSize: Style.space(14)
-                onClicked: if (!pickFileProc.running) pickFileProc.running = true
-                onRightClicked: root.attachClipboardImage()
-              }
-
-              // 2. Desktop Situation Context Toggle Button
-              Button {
-                id: situationBtn
-                enabled: !root.isProcessing
-                iconText: "󰘦"
-                tooltipText: root.situationContextEnabled ? "Situation Context Active (Click to remove)" : "Desktop Situation Context (Active window, directory, git repo, open tools) [Super + Shift + A]"
-                selected: root.situationContextEnabled
-                implicitHeight: Style.space(32)
-                implicitWidth: Style.space(32)
-                Layout.alignment: Qt.AlignBottom
-                fontSize: Style.space(14)
-                onClicked: {
-                  if (!root.situationContextEnabled) {
-                    root.fetchSituationContext()
-                  } else {
-                    root.situationContextEnabled = false
-                    root.situationData = null
-                    root.cancelPendingCaptureRequest()
-                    root.selectionCapture = null
-                  }
-                }
-              }
-
-              // 3. Visual Screenshot Button (multimodal analysis)
-              Button {
-                id: screenBtn
-                enabled: !root.isProcessing
-                iconText: "󰄀"
-                tooltipText: root.screenContextEnabled ? "Visual Screenshot Active (Click to remove)" : "Capture Visual Screenshot for Image Analysis (Right-click: paste clipboard image)"
-                selected: root.screenContextEnabled
-                implicitHeight: Style.space(32)
-                implicitWidth: Style.space(32)
-                Layout.alignment: Qt.AlignBottom
-                fontSize: Style.space(14)
-                onClicked: {
-                  if (!root.screenContextEnabled) {
-                    root.captureScreenNow()
-                  } else {
-                    root.screenContextEnabled = false
-                    root.attachedFilePath = ""
-                    root.lastCaptureInfo = null
-                  }
-                }
-                onRightClicked: root.attachClipboardImage()
-              }
-
-              // 4. Sandbox Write Isolation Toggle Button
-              Button {
-                id: sandboxBtn
-                enabled: !root.isProcessing
-                iconText: root.sandboxMode ? "󰒃" : "󰒄"
-                tooltipText: root.sandboxMode
-                  ? (root.hermesEnforcement === "enforced"
-                      ? "Sandbox: ACTIVE — writes technically denied until you approve (Hermes approval gate)"
-                      : "Sandbox: ACTIVE but NOT enforced — your Hermes profile config weakens it (" + root.hermesEnforcement + ")")
-                  : "Sandbox: OFF — no card is shown automatically and no bypass is pre-granted; the Hermes engine still applies its own gate, so a dangerous write can be denied, and a denial can still be proposed and approved once (click to enable Sandbox Mode)"
-                selected: root.sandboxMode
-                implicitHeight: Style.space(32)
-                implicitWidth: Style.space(32)
-                Layout.alignment: Qt.AlignBottom
-                fontSize: Style.space(14)
-                onClicked: root.toggleSandboxMode()
-              }
-
-              // 4. Multiline Expanding Text Input
-              BorderSurface {
-                id: promptInputContainer
+              // ── Action toolbar ──────────────────────────────────────────
+              // Labelled pills like the reference composer: icon + label are
+              // always visible. Hover animates only colour and icon scale
+              // (compositor-cheap, never layout) — animating layout sizes in
+              // QML can destabilise a RowLayout and blow the whole composer
+              // apart. Toggles carry the kit's selected fill + accent border.
+              RowLayout {
                 Layout.fillWidth: true
-                Layout.alignment: Qt.AlignBottom
-                radius: Style.cornerRadius
-                color: Style.controlFill(promptInput.activeFocus, promptInput.hovered, root.foreground, root.accent)
-                borderSpec: Border.controlSpec(promptInput.activeFocus ? "focus" : (promptInput.hovered ? "hover-cursor" : "normal"), root.foreground, root.accent)
-                implicitHeight: Math.min(Math.max(promptInputFlickable.contentHeight, Style.space(32)), Style.space(160))
+                Layout.preferredHeight: Style.space(28)
+                Layout.leftMargin: Style.space(6)
+                Layout.rightMargin: Style.space(6)
+                Layout.topMargin: Style.space(2)
+                spacing: Style.space(4)
 
-                Flickable {
-                  id: promptInputFlickable
-                  anchors.fill: parent
-                  anchors.topMargin: 1
-                  anchors.bottomMargin: 1
-                  anchors.leftMargin: Style.space(4)
-                  anchors.rightMargin: Style.space(4)
-                  clip: true
-                  contentWidth: width
-                  contentHeight: promptInput.implicitHeight
-                  boundsBehavior: Flickable.StopAtBounds
+                // Attach file (+ right-click pastes clipboard image)
+                Rectangle {
+                  id: chipAttach
+                  readonly property bool hovered: chipAttachMouse.containsMouse
+                  Layout.preferredHeight: Style.space(26)
+                  Layout.preferredWidth: implicitWidth
+                  implicitWidth: chipAttachRow.implicitWidth + Style.space(18)
+                  radius: Style.space(6)
+                  color: hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+                  border.width: 1
+                  border.color: "transparent"
+                  scale: chipAttachMouse.pressed ? 0.97 : 1.0
+                  transformOrigin: Item.Center
+                  Behavior on color { ColorAnimation { duration: 120 } }
+                  Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                  opacity: root.isProcessing ? 0.5 : 1.0
 
-                  ScrollBar.vertical: ScrollBar {
-                    policy: promptInput.lineCount > 4 ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
-                    active: true
+                  RowLayout {
+                    id: chipAttachRow
+                    anchors.centerIn: parent
+                    spacing: Style.space(5)
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "󰐕"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(12)
+                      color: chipAttach.hovered ? root.foreground : root.muted
+                      scale: chipAttach.hovered ? 1.12 : 1.0
+                      transformOrigin: Item.Center
+                      Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "Attach"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(10)
+                      color: chipAttach.hovered ? root.foreground : root.muted
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
                   }
 
-                  TextArea.flickable: TextArea {
-                    id: promptInput
-                    focus: false
-                    width: promptInputFlickable.width
-                    wrapMode: TextEdit.Wrap
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    color: root.foreground
-                    selectionColor: Style.selectionFillFor(root.foreground, root.accent)
-                    selectedTextColor: root.foreground
-                    placeholderTextColor: Qt.darker(root.foreground, 1.6)
-                    placeholderText: root.isRecordingVoice ? "🎙️ Listening… speak now (click mic to transcribe)" : (root.isProcessing ? "Botty is thinking… (you can type your next prompt)" : "Ask Botty or command a desktop action… (Enter to send, Shift+Enter for newline)")
-                    selectByMouse: true
-                    mouseSelectionMode: TextEdit.SelectCharacters
-                    leftPadding: Style.spacing.controlPaddingX
-                    rightPadding: Style.spacing.controlPaddingX
-                    topPadding: Style.spacing.inputPaddingY
-                    bottomPadding: Style.spacing.inputPaddingY
-                    background: null
+                  MouseArea {
+                    id: chipAttachMouse
+                    anchors.fill: parent
+                    enabled: !root.isProcessing
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: function(mouse) {
+                      if (mouse.button === Qt.RightButton)
+                        root.attachClipboardImage()
+                      else if (!pickFileProc.running)
+                        pickFileProc.running = true
+                    }
+                  }
+                }
 
-                    Keys.onReturnPressed: function(event) {
-                      if (event.modifiers & Qt.ShiftModifier) {
-                        event.accepted = false
+                // Screenshot toggle
+                Rectangle {
+                  id: chipShot
+                  readonly property bool active: root.screenContextEnabled
+                  readonly property bool hovered: chipShotMouse.containsMouse
+                  Layout.preferredHeight: Style.space(26)
+                  Layout.preferredWidth: implicitWidth
+                  implicitWidth: chipShotRow.implicitWidth + Style.space(18)
+                  radius: Style.space(6)
+                  color: active ? Style.selectedFillFor(root.foreground, root.accent)
+                       : (hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
+                  border.width: 1
+                  border.color: active ? root.alpha(root.accent, 0.6) : "transparent"
+                  scale: chipShotMouse.pressed ? 0.97 : 1.0
+                  transformOrigin: Item.Center
+                  Behavior on color { ColorAnimation { duration: 120 } }
+                  Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                  opacity: root.isProcessing ? 0.5 : 1.0
+
+                  RowLayout {
+                    id: chipShotRow
+                    anchors.centerIn: parent
+                    spacing: Style.space(5)
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "󰄀"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(12)
+                      color: chipShot.active ? root.accent : (chipShot.hovered ? root.foreground : root.muted)
+                      scale: chipShot.hovered ? 1.12 : 1.0
+                      transformOrigin: Item.Center
+                      Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "Screenshot"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(10)
+                      font.bold: chipShot.active
+                      color: (chipShot.active || chipShot.hovered) ? root.foreground : root.muted
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                  }
+
+                  MouseArea {
+                    id: chipShotMouse
+                    anchors.fill: parent
+                    enabled: !root.isProcessing
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      if (!root.screenContextEnabled) {
+                        root.captureScreenNow()
                       } else {
-                        if (!root.isProcessing && (text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
-                          root.sendQuery(text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
-                        }
-                        event.accepted = true
+                        root.screenContextEnabled = false
+                        root.attachedFilePath = ""
+                        root.lastCaptureInfo = null
                       }
                     }
+                  }
+                }
 
-                    Keys.onEnterPressed: function(event) {
-                      if (event.modifiers & Qt.ShiftModifier) {
-                        event.accepted = false
+                // Desktop context toggle
+                Rectangle {
+                  id: chipCtx
+                  readonly property bool active: root.situationContextEnabled
+                  readonly property bool hovered: chipCtxMouse.containsMouse
+                  Layout.preferredHeight: Style.space(26)
+                  Layout.preferredWidth: implicitWidth
+                  implicitWidth: chipCtxRow.implicitWidth + Style.space(18)
+                  radius: Style.space(6)
+                  color: active ? Style.selectedFillFor(root.foreground, root.accent)
+                       : (hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
+                  border.width: 1
+                  border.color: active ? root.alpha(root.accent, 0.6) : "transparent"
+                  scale: chipCtxMouse.pressed ? 0.97 : 1.0
+                  transformOrigin: Item.Center
+                  Behavior on color { ColorAnimation { duration: 120 } }
+                  Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                  opacity: root.isProcessing ? 0.5 : 1.0
+
+                  RowLayout {
+                    id: chipCtxRow
+                    anchors.centerIn: parent
+                    spacing: Style.space(5)
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "󰘦"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(12)
+                      color: chipCtx.active ? root.accent : (chipCtx.hovered ? root.foreground : root.muted)
+                      scale: chipCtx.hovered ? 1.12 : 1.0
+                      transformOrigin: Item.Center
+                      Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "Context"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(10)
+                      font.bold: chipCtx.active
+                      color: (chipCtx.active || chipCtx.hovered) ? root.foreground : root.muted
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                  }
+
+                  MouseArea {
+                    id: chipCtxMouse
+                    anchors.fill: parent
+                    enabled: !root.isProcessing
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      if (!root.situationContextEnabled) {
+                        root.fetchSituationContext()
                       } else {
-                        if (!root.isProcessing && (text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
-                          root.sendQuery(text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
-                        }
-                        event.accepted = true
+                        root.situationContextEnabled = false
+                        root.situationData = null
+                        root.cancelPendingCaptureRequest()
+                        root.selectionCapture = null
                       }
                     }
+                  }
+                }
 
-                    Keys.onPressed: function(event) {
-                      // SUPER + SHIFT + UP: select all previous text (cursor to start)
-                      if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
-                        if (typeof moveCursorSelection === "function") {
-                          moveCursorSelection(0)
-                        } else {
-                          select(0, cursorPosition)
-                        }
-                        event.accepted = true
-                        return
-                      }
+                // Sandbox toggle
+                Rectangle {
+                  id: chipSandbox
+                  readonly property bool active: root.sandboxMode
+                  readonly property bool hovered: chipSandboxMouse.containsMouse
+                  Layout.preferredHeight: Style.space(26)
+                  Layout.preferredWidth: implicitWidth
+                  implicitWidth: chipSandboxRow.implicitWidth + Style.space(18)
+                  radius: Style.space(6)
+                  color: active ? Style.selectedFillFor(root.foreground, root.accent)
+                       : (hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
+                  border.width: 1
+                  border.color: active ? root.alpha(root.accent, 0.6) : "transparent"
+                  scale: chipSandboxMouse.pressed ? 0.97 : 1.0
+                  transformOrigin: Item.Center
+                  Behavior on color { ColorAnimation { duration: 120 } }
+                  Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                  opacity: root.isProcessing ? 0.5 : 1.0
 
-                      // SUPER + SHIFT + DOWN: select till end of text (cursor to end)
-                      if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
-                        if (typeof moveCursorSelection === "function") {
-                          moveCursorSelection(text.length)
-                        } else {
-                          select(cursorPosition, text.length)
-                        }
-                        event.accepted = true
-                        return
-                      }
+                  RowLayout {
+                    id: chipSandboxRow
+                    anchors.centerIn: parent
+                    spacing: Style.space(5)
+                    Text {
+                      textFormat: Text.PlainText
+                      text: root.sandboxMode ? "󰒃" : "󰒄"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(12)
+                      color: chipSandbox.active ? root.accent : (chipSandbox.hovered ? root.foreground : root.muted)
+                      scale: chipSandbox.hovered ? 1.12 : 1.0
+                      transformOrigin: Item.Center
+                      Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "Sandbox"
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(10)
+                      font.bold: chipSandbox.active
+                      color: (chipSandbox.active || chipSandbox.hovered) ? root.foreground : root.muted
+                      Behavior on color { ColorAnimation { duration: 120 } }
+                    }
+                  }
 
-                      // SUPER + UP (without shift): jump cursor to start
-                      if ((event.modifiers & Qt.MetaModifier) && !(event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
-                        cursorPosition = 0
-                        deselect()
-                        event.accepted = true
-                        return
-                      }
+                  MouseArea {
+                    id: chipSandboxMouse
+                    anchors.fill: parent
+                    enabled: !root.isProcessing
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.toggleSandboxMode()
+                  }
+                }
 
-                      // SUPER + DOWN (without shift): jump cursor to end
-                      if ((event.modifiers & Qt.MetaModifier) && !(event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
-                        cursorPosition = text.length
-                        deselect()
-                        event.accepted = true
-                        return
-                      }
+                Item { Layout.fillWidth: true }
+              }
 
-                      // PageUp / PageDown scrolls chat
-                      if (event.key === Qt.Key_PageUp) {
-                        root.scrollChat(-4)
-                        event.accepted = true
-                        return
-                      }
-                      if (event.key === Qt.Key_PageDown) {
-                        root.scrollChat(4)
-                        event.accepted = true
-                        return
-                      }
+              // Hairline separator between toolbar and input line
+              Rectangle {
+                Layout.fillWidth: true
+                Layout.leftMargin: Style.space(8)
+                Layout.rightMargin: Style.space(8)
+                implicitHeight: 1
+                color: root.alpha(root.foreground, 0.12)
+              }
 
-                      // Ctrl+Up / Ctrl+Down scrolls chat from input
-                      if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Up) {
+              // ── Input line ──────────────────────────────────────────────
+              RowLayout {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Style.space(34)
+                Layout.leftMargin: Style.space(6)
+                Layout.rightMargin: Style.space(6)
+                spacing: 0
+
+                TextField {
+                  id: promptInput
+                  Layout.fillWidth: true
+                  Layout.preferredHeight: Style.space(34)
+                  Layout.alignment: Qt.AlignVCenter
+                  focus: false
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  color: root.foreground
+                  verticalAlignment: TextInput.AlignVCenter
+                  selectionColor: Style.selectionFillFor(root.foreground, root.accent)
+                  selectedTextColor: root.foreground
+                  placeholderTextColor: Qt.darker(root.foreground, 1.6)
+                  placeholderText: root.isRecordingVoice ? "🎙️ Listening… speak now (click mic to transcribe)" : (root.isProcessing ? "Botty is thinking… (you can type your next prompt)" : "Ask Botty… (Enter to send)")
+                  selectByMouse: true
+                  mouseSelectionMode: TextInput.SelectCharacters
+                  leftPadding: Style.spacing.controlPaddingX
+                  rightPadding: Style.spacing.controlPaddingX
+                  background: null
+
+                  Keys.onReturnPressed: function(event) {
+                    if (!root.isProcessing && (text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
+                      root.sendQuery(text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
+                    }
+                    event.accepted = true
+                  }
+
+                  Keys.onEnterPressed: function(event) {
+                    if (!root.isProcessing && (text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
+                      root.sendQuery(text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
+                    }
+                    event.accepted = true
+                  }
+
+                  Keys.onPressed: function(event) {
+                    // SUPER + SHIFT + UP: select all previous text (cursor to start)
+                    if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
+                      if (typeof moveCursorSelection === "function") {
+                        moveCursorSelection(0)
+                      } else {
+                        select(0, cursorPosition)
+                      }
+                      event.accepted = true
+                      return
+                    }
+
+                    // SUPER + SHIFT + DOWN: select till end of text (cursor to end)
+                    if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
+                      if (typeof moveCursorSelection === "function") {
+                        moveCursorSelection(text.length)
+                      } else {
+                        select(cursorPosition, text.length)
+                      }
+                      event.accepted = true
+                      return
+                    }
+
+                    // SUPER + UP (without shift): jump cursor to start
+                    if ((event.modifiers & Qt.MetaModifier) && !(event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
+                      cursorPosition = 0
+                      deselect()
+                      event.accepted = true
+                      return
+                    }
+
+                    // SUPER + DOWN (without shift): jump cursor to end
+                    if ((event.modifiers & Qt.MetaModifier) && !(event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
+                      cursorPosition = text.length
+                      deselect()
+                      event.accepted = true
+                      return
+                    }
+
+                    // PageUp / PageDown scrolls chat
+                    if (event.key === Qt.Key_PageUp) {
+                      root.scrollChat(-4)
+                      event.accepted = true
+                      return
+                    }
+                    if (event.key === Qt.Key_PageDown) {
+                      root.scrollChat(4)
+                      event.accepted = true
+                      return
+                    }
+
+                    // Ctrl+Up / Ctrl+Down scrolls chat from input
+                    if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Up) {
+                      root.scrollChat(-1)
+                      event.accepted = true
+                      return
+                    }
+                    if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Down) {
+                      root.scrollChat(1)
+                      event.accepted = true
+                      return
+                    }
+
+                    // Plain Up/Down when input is empty scrolls chat
+                    if (!event.modifiers && promptInput.text.length === 0) {
+                      if (event.key === Qt.Key_Up) {
                         root.scrollChat(-1)
                         event.accepted = true
                         return
                       }
-                      if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Down) {
+                      if (event.key === Qt.Key_Down) {
                         root.scrollChat(1)
                         event.accepted = true
                         return
-                      }
-
-                      // Plain Up/Down when input is empty scrolls chat
-                      if (!event.modifiers && promptInput.text.length === 0) {
-                        if (event.key === Qt.Key_Up) {
-                          root.scrollChat(-1)
-                          event.accepted = true
-                          return
-                        }
-                        if (event.key === Qt.Key_Down) {
-                          root.scrollChat(1)
-                          event.accepted = true
-                          return
-                        }
                       }
                     }
                   }
                 }
               }
 
-              // 5. Voice Dictation Button
-              Button {
-                id: micBtn
-                enabled: !root.isProcessing
-                iconText: root.isRecordingVoice ? "󰍬" : "󰍭"
-                tooltipText: root.isRecordingVoice ? "Stop recording & transcribe" : "Voice Dictation (Click to speak)"
-                selected: root.isRecordingVoice
-                opacity: root.isRecordingVoice ? root.voicePulseOpacity : 1.0
-                implicitHeight: Style.space(32)
-                implicitWidth: Style.space(32)
-                Layout.alignment: Qt.AlignBottom
-                onClicked: root.toggleVoiceDictation()
-              }
+              // ── Footer row: mic left, Send right ────────────────────────
+              RowLayout {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Style.space(32)
+                Layout.leftMargin: Style.space(6)
+                Layout.rightMargin: Style.space(6)
+                Layout.bottomMargin: Style.space(4)
+                spacing: Style.space(6)
 
-              // 6. Send Button
-              Button {
-                iconText: "󰒭"
-                text: "Send"
-                enabled: !root.isProcessing
-                selected: true
-                implicitHeight: Style.space(32)
-                Layout.alignment: Qt.AlignBottom
-                onClicked: {
-                  if (!root.isProcessing && (promptInput.text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
-                    root.sendQuery(promptInput.text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
+                Button {
+                  id: micBtn
+                  enabled: !root.isProcessing
+                  iconText: root.isRecordingVoice ? "󰍬" : "󰍭"
+                  tooltipText: root.isRecordingVoice ? "Stop recording & transcribe" : "Voice Dictation (Click to speak)"
+                  selected: root.isRecordingVoice
+                  opacity: root.isRecordingVoice ? root.voicePulseOpacity : 1.0
+                  implicitHeight: Style.space(28)
+                  implicitWidth: Style.space(28)
+                  onClicked: root.toggleVoiceDictation()
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Button {
+                  id: sendBtn
+                  iconText: "󰒭"
+                  text: "Send"
+                  enabled: !root.isProcessing
+                  selected: true
+                  implicitHeight: Style.space(28)
+                  onClicked: {
+                    if (!root.isProcessing && (promptInput.text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
+                      root.sendQuery(promptInput.text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
+                    }
                   }
                 }
               }
@@ -3923,6 +3892,7 @@ Panel {
 
          ScrollView {
             visible: root.pendingProposals > 0 || root.approvedProposals > 0
+            ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
             Layout.fillWidth: true
             implicitHeight: Math.min((root.pendingProposals + root.approvedProposals) * Style.space(64) + Style.space(8), Style.space(220))
             clip: true
@@ -4143,6 +4113,7 @@ Panel {
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
+            ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
 
             ListView {
               id: memoriesList
@@ -4223,6 +4194,7 @@ Panel {
             Layout.fillWidth: true
             implicitHeight: Style.space(130)
             clip: true
+            ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
 
             ListView {
               id: skillsList
@@ -4307,72 +4279,60 @@ Panel {
           return (allProviders.length > 0) ? allProviders[0] : ({ id: "opencode-go", name: "OpenCode Go", models: [] })
         }
 
-        readonly property var filteredModels: {
+        readonly property var engineOptions: {
+          var out = []
+          for (var i = 0; i < allEngines.length; i++) {
+            out.push({ value: allEngines[i].id, label: allEngines[i].name || allEngines[i].id })
+          }
+          return out
+        }
+
+        readonly property var providerOptions: {
+          var out2 = []
+          for (var j = 0; j < allProviders.length; j++) {
+            out2.push({ value: allProviders[j].id, label: allProviders[j].name || allProviders[j].id })
+          }
+          return out2
+        }
+
+        readonly property var modelOptions: {
           var list = (currentProviderObj && currentProviderObj.models) ? currentProviderObj.models : []
-          var filter = root.modelSearchFilter.trim().toLowerCase()
-          if (!filter) return list
-          return list.filter(function(m) {
-            var id = String(m.id || "").toLowerCase()
-            var name = String(m.name || "").toLowerCase()
-            return id.indexOf(filter) !== -1 || name.indexOf(filter) !== -1
-          })
+          var out3 = []
+          for (var k = 0; k < list.length; k++) {
+            out3.push({ value: list[k].id, label: list[k].name || list[k].id, description: list[k].id })
+          }
+          return out3
         }
 
         ColumnLayout {
           anchors.fill: parent
           spacing: Style.space(10)
 
-          // Sub-Tab Switcher Row
-          RowLayout {
+          // Section picker: one menu instead of three tab buttons.
+          Dropdown {
+            id: sectionDropdown
             Layout.fillWidth: true
-            spacing: Style.space(6)
-
-            Button {
-              iconText: "󰘚"
-              text: "Engine & Models"
-              selected: settingsViewItem.settingsTab === "models"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
-              onClicked: {
-                settingsViewItem.settingsTab = "models"
-                // A sub-tab switch destroys the model-search field if it holds focus;
-                // without this the popup is left with no active-focus item and
-                // Escape/panel keys stop working until the user clicks inside.
-                root.releasePromptFocus()
-              }
+            label: "Section"
+            options: [
+              { value: "models", label: "Engine & Models" },
+              { value: "sandbox", label: "Security & Sandbox" },
+              { value: "notifications", label: "Notifications" }
+            ]
+            foreground: root.foreground
+            accent: root.accent
+            fontFamily: root.fontFamily
+            onChanged: function(v) {
+              settingsViewItem.settingsTab = v
+              // A section switch destroys the focused field if one holds focus;
+              // without this the popup is left with no active-focus item and
+              // Escape/panel keys stop working until the user clicks inside.
+              root.releasePromptFocus()
             }
-
-            Button {
-              iconText: "󰒃"
-              text: "Security & Sandbox"
-              selected: settingsViewItem.settingsTab === "sandbox"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
-              onClicked: {
-                settingsViewItem.settingsTab = "sandbox"
-                // A sub-tab switch destroys the model-search field if it holds focus;
-                // without this the popup is left with no active-focus item and
-                // Escape/panel keys stop working until the user clicks inside.
-                root.releasePromptFocus()
-              }
+            Binding {
+              target: sectionDropdown
+              property: "value"
+              value: settingsViewItem.settingsTab
             }
-
-            Button {
-              iconText: "󰂚"
-              text: "Notifications"
-              selected: settingsViewItem.settingsTab === "notifications"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
-              onClicked: {
-                settingsViewItem.settingsTab = "notifications"
-                // A sub-tab switch destroys the model-search field if it holds focus;
-                // without this the popup is left with no active-focus item and
-                // Escape/panel keys stop working until the user clicks inside.
-                root.releasePromptFocus()
-              }
-            }
-
-            Item { Layout.fillWidth: true }
           }
 
           // ── TAB: MODELS & ENGINES ──
@@ -4382,217 +4342,102 @@ Panel {
             Layout.fillHeight: true
             spacing: Style.space(10)
 
-            // Section 1: Agent Engine
-            ColumnLayout {
+            Dropdown {
+              id: engineDropdown
               Layout.fillWidth: true
-              spacing: Style.space(4)
-
-              Text {
-                textFormat: Text.PlainText
-                text: "1. Agent Engine (Backend Runner):"
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                color: root.accent
-                elide: Text.ElideRight
-                Layout.fillWidth: true
+              label: "Engine"
+              options: settingsViewItem.engineOptions
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onChanged: function(v) {
+                root.selectEngine(v)
+                modelsProc.command = ["python3", root.scriptPath(), "models", "--engine", v]
+                modelsProc.running = true
               }
-
-              Flow {
-                Layout.fillWidth: true
-                spacing: Style.space(6)
-
-                Repeater {
-                  model: settingsViewItem.allEngines
-                  delegate: Button {
-                    text: (modelData.icon ? (modelData.icon + " ") : "") + (modelData.name || modelData.id)
-                    tooltipText: modelData.name + " (" + modelData.desc + ")"
-                    fontSize: Style.space(11)
-                    selected: modelData.id === (root.rawStatus.active_engine || "hermes")
-                    implicitHeight: Style.space(32)
-                    onClicked: {
-                      root.selectEngine(modelData.id)
-                      modelsProc.command = ["python3", root.scriptPath(), "models", "--engine", modelData.id]
-                      modelsProc.running = true
-                    }
-                  }
-                }
+              Binding {
+                target: engineDropdown
+                property: "value"
+                value: root.rawStatus.active_engine || "hermes"
               }
             }
 
-            PanelSeparator { Layout.fillWidth: true }
-
-            // Section 2: Active Inference Providers
-            ColumnLayout {
+            RowLayout {
               Layout.fillWidth: true
-              spacing: Style.space(4)
-
-              Text {
-                textFormat: Text.PlainText
-                text: "2. Active Inference Providers in " + (root.rawStatus.active_engine ? root.rawStatus.active_engine.toUpperCase() : "HERMES") + " (" + settingsViewItem.allProviders.length + " configured):"
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                color: root.accent
-                elide: Text.ElideRight
-                Layout.fillWidth: true
-              }
-
-              Flow {
-                Layout.fillWidth: true
-                spacing: Style.space(6)
-
-                Repeater {
-                  model: settingsViewItem.allProviders
-                  delegate: Button {
-                    text: modelData.name || modelData.id
-                    fontSize: Style.space(11)
-                    selected: modelData.id === (settingsViewItem.currentProviderObj ? settingsViewItem.currentProviderObj.id : "")
-                    implicitHeight: Style.space(32)
-                    onClicked: {
-                      root.selectedProviderId = modelData.id
-                      root.modelSearchFilter = ""
-                    }
-                  }
-                }
-              }
-            }
-
-            // Section 3: Model Search & Selector
-            ColumnLayout {
-              Layout.fillWidth: true
-              Layout.fillHeight: true
               spacing: Style.space(6)
 
-              RowLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(6)
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: "3. Select Model (" + settingsViewItem.filteredModels.length + " in " + settingsViewItem.currentProviderObj.name + "):"
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
-                  color: root.accent
-                  elide: Text.ElideRight
-                  Layout.fillWidth: true
-                }
-
-                Item { Layout.fillWidth: true }
+              Text {
+                textFormat: Text.PlainText
+                text: "Omarchy default: " + (root.rawStatus.omarchy_default_agent || "unset")
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: root.dim
+                elide: Text.ElideRight
               }
 
-              Loader {
-                id: modelSearchLoader
-                Layout.fillWidth: true
-                active: root.opened && root.currentView === "settings"
-                        && settingsViewItem.settingsTab === "models"
-                sourceComponent: Component {
-                  TextField {
-                    id: modelSearchInput
-                    anchors.fill: parent
-                    implicitHeight: Style.space(32)
-                    placeholderText: "🔍 Search models under " + settingsViewItem.currentProviderObj.name + "…"
-                    font.pixelSize: Style.font.body
-                    text: root.modelSearchFilter
-                    onTextChanged: root.modelSearchFilter = text
-                    Keys.onPressed: function(event) {
-                      if (event.key === Qt.Key_Escape) {
-                        // Hand the keyboard back: a focused field used to swallow
-                        // Escape, so the popup could not be dismissed by keyboard.
-                        root.releasePromptFocus()
-                        event.accepted = true
-                      }
-                    }
-                  }
-                }
+              Button {
+                text: "Make " + (root.rawStatus.resolved_engine || "") + " the Omarchy default"
+                visible: ["hermes", "omp", "opencode", "pi", "claude", "codex"].indexOf(root.rawStatus.resolved_engine || "") !== -1
+                         && (root.rawStatus.omarchy_default_agent || "") !== (root.rawStatus.resolved_engine || "")
+                implicitHeight: Style.space(26)
+                fontSize: Style.space(10)
+                onClicked: root.makeOmarchyDefault()
               }
 
-              ScrollView {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                clip: true
+              Item { Layout.fillWidth: true }
+            }
 
-                ListView {
-                  id: modelsList
-                  model: settingsViewItem.filteredModels
-                  spacing: Style.space(6)
-
-                  delegate: Item {
-                    width: modelsList.width
-                    implicitHeight: modelCard.implicitHeight + Style.space(4)
-                    readonly property bool isCurrent: modelData.id === root.rawStatus.active_model && root.selectedProviderId === root.rawStatus.active_provider
-
-                    BorderSurface {
-                      id: modelCard
-                      anchors.left: parent.left
-                      anchors.right: parent.right
-                      anchors.leftMargin: Style.space(2)
-                      anchors.rightMargin: Style.space(2)
-                      implicitHeight: modelRow.implicitHeight + Style.space(14)
-                      radius: Style.space(8)
-                      color: isCurrent ? root.alpha(root.accent, 0.15) : root.alpha(root.foreground, 0.04)
-                      borderSpec: Border.controlSpec("normal", isCurrent ? root.accent : root.alpha(root.foreground, 0.1), root.accent)
-
-                      RowLayout {
-                        id: modelRow
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.margins: Style.space(7)
-                        spacing: Style.space(8)
-
-                        Text {
-                          textFormat: Text.PlainText
-                          text: isCurrent ? "󰄬" : "🐼"
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.icon
-                          color: isCurrent ? root.accent : root.muted
-                        }
-
-                        ColumnLayout {
-                          Layout.fillWidth: true
-                          spacing: Style.space(2)
-
-                          RowLayout {
-                            spacing: Style.space(6)
-
-                            Text {
-                              textFormat: Text.PlainText
-                              text: modelData.name || modelData.id
-                              font.family: root.fontFamily
-                              font.pixelSize: Style.font.body
-                              font.bold: isCurrent
-                              color: isCurrent ? root.accent : root.foreground
-                              elide: Text.ElideRight
-                              Layout.fillWidth: true
-                            }
-                          }
-
-                          Text {
-                            text: modelData.id
-                            textFormat: Text.PlainText
-                            font.family: "JetBrainsMono Nerd Font"
-                            font.pixelSize: Style.space(10)
-                            color: root.dim
-                            elide: Text.ElideRight
-                            Layout.fillWidth: true
-                          }
-                        }
-
-                        Button {
-                          text: isCurrent ? "Active" : "Select"
-                          selected: isCurrent
-                          implicitHeight: Style.space(32)
-                          fontSize: Style.space(10)
-                          onClicked: root.selectModel(modelData.id, root.selectedProviderId)
-                        }
-                      }
-                    }
-                  }
-                }
+            Dropdown {
+              id: providerDropdown
+              Layout.fillWidth: true
+              label: "Provider (" + settingsViewItem.allProviders.length + " configured)"
+              options: settingsViewItem.providerOptions
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onChanged: function(v) { root.selectedProviderId = v }
+              Binding {
+                target: providerDropdown
+                property: "value"
+                value: settingsViewItem.currentProviderObj ? settingsViewItem.currentProviderObj.id : ""
               }
             }
+
+            SearchableDropdown {
+              id: modelDropdown
+              Layout.fillWidth: true
+              label: "Model (" + settingsViewItem.modelOptions.length + " in " + settingsViewItem.currentProviderObj.name + ")"
+              options: settingsViewItem.modelOptions
+              placeholderText: "Search models…"
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onChanged: function(v) {
+                if (v !== "")
+                  root.selectModel(v, settingsViewItem.currentProviderObj.id)
+              }
+              Binding {
+                target: modelDropdown
+                property: "value"
+                value: (root.selectedProviderId === root.rawStatus.active_provider)
+                       ? (root.rawStatus.active_model || "") : ""
+              }
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: "Hermes profile: " + (root.rawStatus.hermes_profile || "botty")
+                    + (root.rawStatus.hermes_profile === "default"
+                       ? " (dedicated botty profile not found — using the default profile)"
+                       : "")
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              color: root.dim
+              elide: Text.ElideRight
+              Layout.fillWidth: true
+            }
+
+            Item { Layout.fillHeight: true }
           }
 
           // ── TAB: SECURITY & SANDBOX ──
@@ -4602,94 +4447,28 @@ Panel {
             Layout.fillHeight: true
             spacing: Style.space(12)
 
-            BorderSurface {
+            Toggle {
               Layout.fillWidth: true
-              implicitHeight: sbBoxCol.implicitHeight + Style.space(20)
-              radius: Style.space(8)
-              color: root.sandboxMode ? root.alpha(root.accent, 0.08) : root.alpha(root.warning, 0.08)
-              borderSpec: Border.controlSpec("normal", root.sandboxMode ? root.alpha(root.accent, 0.3) : root.alpha(root.warning, 0.3), root.accent)
+              label: "Sandboxed write protection"
+              description: root.sandboxMode
+                ? "Writes are denied until you approve. Full read access."
+                : "The engine gate still applies; a denied write can be proposed and approved once."
+              checked: root.sandboxMode
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onClicked: root.toggleSandboxMode()
+            }
 
-              ColumnLayout {
-                id: sbBoxCol
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.margins: Style.space(10)
-                spacing: Style.space(10)
-
-                RowLayout {
-                  Layout.fillWidth: true
-                  spacing: Style.space(10)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: root.sandboxMode ? "󰒃" : "󰒄"
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.space(24)
-                    color: root.sandboxMode ? root.accent : root.warning
-                  }
-
-                  ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: Style.space(2)
-
-                    Text {
-                      textFormat: Text.PlainText
-                      text: root.sandboxMode ? "Sandboxed Write Protection: ACTIVE" : "Sandboxed Write Protection: ENGINE GATE"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
-                      font.bold: true
-                      color: root.foreground
-                      elide: Text.ElideRight
-                      Layout.fillWidth: true
-                    }
-
-                    Text {
-                      textFormat: Text.PlainText
-                      text: root.sandboxMode
-                        ? (root.hermesEnforcement === "enforced"
-                            ? "Hermes engine: writes technically denied until you approve. Full read access active."
-                            : "WARNING: sandbox NOT enforced — your Hermes profile config weakens it (" + root.hermesEnforcement + ")")
-                        : "No card is shown automatically and no bypass is pre-granted: the Hermes engine still applies its own gate, so a dangerous write can be denied. A denied action can still be proposed, and approving it once runs exactly that proposal."
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(10)
-                      color: root.sandboxMode && root.hermesEnforcement !== "enforced" ? root.warning : root.dim
-                      wrapMode: Text.Wrap
-                      Layout.fillWidth: true
-                    }
-                  }
-
-                  Button {
-                    text: root.sandboxMode ? "Disable Sandbox Mode" : "Enable (Lock)"
-                    iconText: root.sandboxMode ? "󰒄" : "󰒃"
-                    implicitHeight: Style.space(32)
-                    fontSize: Style.space(10)
-                    selected: root.sandboxMode
-                    onClicked: root.toggleSandboxMode()
-                  }
-                }
-
-                PanelSeparator { Layout.fillWidth: true }
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: "How Sandboxing Works in Botty:"
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.space(11)
-                  font.bold: true
-                  color: root.accent
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: "• Unrestricted Read Access: Botty can always read your files, inspect directories, check system logs, analyze git branches, and view process output without restriction.\n• Technically Enforced Sandbox (Hermes engine): Sandboxed runs launch Hermes WITHOUT --yolo, so its single-query approval gate (default: deny for dangerous commands) technically blocks writes and state changes regardless of prompt content. Botty warns you if your Hermes profile config weakens this.\n• Approval Card: When a task needs writes, the agent proposes concrete actions and Botty shows an approval card. Approving executes ONE follow-up whose prompt is the human-approved proposal itself — the original query and attachment/screen content are not re-inlined into that privileged run.\n• Non-Hermes engines (omp/claude/codex) run under their own permission models — the sandbox directive is advisory there, not engine-enforced."
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.space(10)
-                  color: root.foreground
-                  wrapMode: Text.Wrap
-                  Layout.fillWidth: true
-                }
-              }
+            Text {
+              textFormat: Text.PlainText
+              visible: root.sandboxMode && root.hermesEnforcement !== "enforced"
+              text: "Warning — sandbox not enforced: your Hermes profile config weakens it (" + root.hermesEnforcement + ")."
+              font.family: root.fontFamily
+              font.pixelSize: Style.space(10)
+              color: root.warning
+              wrapMode: Text.Wrap
+              Layout.fillWidth: true
             }
 
             Item { Layout.fillHeight: true }
@@ -4702,166 +4481,53 @@ Panel {
             Layout.fillHeight: true
             spacing: Style.space(12)
 
-            BorderSurface {
+            Toggle {
               Layout.fillWidth: true
-              implicitHeight: notifBoxCol.implicitHeight + Style.space(20)
-              radius: Style.space(8)
-              color: root.alpha(root.foreground, 0.04)
-              borderSpec: Border.controlSpec("normal", root.alpha(root.foreground, 0.12), root.accent)
+              label: "Desktop notifications"
+              description: "Native alerts via notify-send while the widget is closed."
+              checked: root.notificationConfig.enabled
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onClicked: root.setNotificationPref("enabled", !root.notificationConfig.enabled)
+            }
 
-              ColumnLayout {
-                id: notifBoxCol
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.margins: Style.space(10)
-                spacing: Style.space(10)
+            Toggle {
+              Layout.fillWidth: true
+              label: "Task completed"
+              checked: root.notificationConfig.on_complete
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onClicked: root.setNotificationPref("on_complete", !root.notificationConfig.on_complete)
+            }
 
-                // Master Toggle
-                RowLayout {
-                  Layout.fillWidth: true
-                  spacing: Style.space(10)
+            Toggle {
+              Layout.fillWidth: true
+              label: "Permission required / blocked"
+              checked: root.notificationConfig.on_blocked
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onClicked: root.setNotificationPref("on_blocked", !root.notificationConfig.on_blocked)
+            }
 
-                  Text {
-                    textFormat: Text.PlainText
-                    text: "󰂚"
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.space(20)
-                    color: root.notificationConfig.enabled ? root.accent : root.muted
-                  }
+            Toggle {
+              Layout.fillWidth: true
+              label: "Execution error & timeout"
+              checked: root.notificationConfig.on_error
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onClicked: root.setNotificationPref("on_error", !root.notificationConfig.on_error)
+            }
 
-                  ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: Style.space(2)
-
-                    Text {
-                      textFormat: Text.PlainText
-                      text: "System Desktop Notifications"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
-                      font.bold: true
-                      color: root.foreground
-                      elide: Text.ElideRight
-                      Layout.fillWidth: true
-                    }
-
-                    Text {
-                      textFormat: Text.PlainText
-                      text: "Send native desktop alerts via notify-send when widget is in the background."
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(10)
-                      color: root.dim
-                      wrapMode: Text.Wrap
-                      Layout.fillWidth: true
-                    }
-                  }
-
-                  Button {
-                    text: root.notificationConfig.enabled ? "Enabled" : "Disabled"
-                    selected: root.notificationConfig.enabled
-                    implicitHeight: Style.space(32)
-                    fontSize: Style.space(10)
-                    onClicked: root.setNotificationPref("enabled", !root.notificationConfig.enabled)
-                  }
-                }
-
-                PanelSeparator { Layout.fillWidth: true }
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: "Event Notification Triggers:"
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.space(11)
-                  font.bold: true
-                  color: root.accent
-                }
-
-                // Trigger 1: Task complete
-                RowLayout {
-                  Layout.fillWidth: true
-                  spacing: Style.space(8)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: "󰄬 Task Completed"
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.space(11)
-                    color: root.foreground
-                    Layout.fillWidth: true
-                  }
-
-                  Button {
-                    text: root.notificationConfig.on_complete ? "ON" : "OFF"
-                    selected: root.notificationConfig.on_complete
-                    implicitHeight: Style.space(32)
-                    fontSize: Style.space(9)
-                    onClicked: root.setNotificationPref("on_complete", !root.notificationConfig.on_complete)
-                  }
-                }
-
-                // Trigger 2: Blocked / Permission
-                RowLayout {
-                  Layout.fillWidth: true
-                  spacing: Style.space(8)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: "🔒 Permission Required / Blocked"
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.space(11)
-                    color: root.foreground
-                    Layout.fillWidth: true
-                  }
-
-                  Button {
-                    text: root.notificationConfig.on_blocked ? "ON" : "OFF"
-                    selected: root.notificationConfig.on_blocked
-                    implicitHeight: Style.space(32)
-                    fontSize: Style.space(9)
-                    onClicked: root.setNotificationPref("on_blocked", !root.notificationConfig.on_blocked)
-                  }
-                }
-
-                // Trigger 3: Errors / Timeouts
-                RowLayout {
-                  Layout.fillWidth: true
-                  spacing: Style.space(8)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: "󰅚 Execution Error & Timeout"
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.space(11)
-                    color: root.foreground
-                    Layout.fillWidth: true
-                  }
-
-                  Button {
-                    text: root.notificationConfig.on_error ? "ON" : "OFF"
-                    selected: root.notificationConfig.on_error
-                    implicitHeight: Style.space(32)
-                    fontSize: Style.space(9)
-                    onClicked: root.setNotificationPref("on_error", !root.notificationConfig.on_error)
-                  }
-                }
-
-                PanelSeparator { Layout.fillWidth: true }
-
-                RowLayout {
-                  Layout.fillWidth: true
-                  spacing: Style.space(8)
-
-                  Button {
-                    iconText: "󰂚"
-                    text: "Send Test Notification"
-                    implicitHeight: Style.space(32)
-                    fontSize: Style.space(10)
-                    onClicked: root.testSystemNotification("complete")
-                  }
-
-                  Item { Layout.fillWidth: true }
-                }
-              }
+            Button {
+              iconText: "󰂚"
+              text: "Send Test Notification"
+              implicitHeight: Style.space(32)
+              fontSize: Style.space(10)
+              onClicked: root.testSystemNotification("complete")
             }
 
             Item { Layout.fillHeight: true }
@@ -4881,9 +4547,17 @@ Panel {
         readonly property var hermesTraceObj: (root.logsData && root.logsData.hermes_trace) ? root.logsData.hermes_trace : null
         readonly property var traceSteps: (hermesTraceObj && hermesTraceObj.steps) ? hermesTraceObj.steps : []
 
+        // Display-only truncation: the panel is 560px wide, so full reasoning
+        // traces and pretty-printed tool JSON made each step taller than the
+        // viewport. The Copy button still copies the full untruncated data.
+        function truncText(s, n) {
+          s = String(s || "")
+          return s.length > n ? s.substring(0, n) + "… [truncated in view — Copy for full text]" : s
+        }
+
         ColumnLayout {
           anchors.fill: parent
-          spacing: Style.space(10)
+          spacing: Style.space(6)
 
           RowLayout {
             Layout.fillWidth: true
@@ -4891,9 +4565,9 @@ Panel {
 
             Text {
               textFormat: Text.PlainText
-              text: "Hermes Task Trace & Real Agent Logs"
+              text: "Agent Logs"
               font.family: root.fontFamily
-              font.pixelSize: Style.font.title
+              font.pixelSize: Style.space(13)
               font.bold: true
               color: root.foreground
               elide: Text.ElideRight
@@ -4905,8 +4579,8 @@ Panel {
             Button {
               iconText: "󰌑"
               text: "Back to Chat"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(9)
               onClicked: { root.currentView = "chat" }
             }
           }
@@ -4914,41 +4588,41 @@ Panel {
           // Tab switchers & actions
           RowLayout {
             Layout.fillWidth: true
-            spacing: Style.space(5)
+            spacing: Style.space(4)
 
             Button {
               iconText: "󰈙"
-              text: "Hermes Trace"
+              text: "Trace"
               selected: logsViewItem.logTab === "hermes-trace"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(9)
               onClicked: { logsViewItem.logTab = "hermes-trace" }
             }
 
             Button {
               iconText: "󰚩"
-              text: "Agent Log"
+              text: "Agent"
               selected: logsViewItem.logTab === "hermes-agent"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(9)
               onClicked: { logsViewItem.logTab = "hermes-agent" }
             }
 
             Button {
               iconText: "󰅚"
-              text: "Errors Log"
+              text: "Errors"
               selected: logsViewItem.logTab === "hermes-errors"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(9)
               onClicked: { logsViewItem.logTab = "hermes-errors" }
             }
 
             Button {
               iconText: "󰘦"
-              text: "Botty Log"
+              text: "Botty"
               selected: logsViewItem.logTab === "botty-stream"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(9)
               onClicked: { logsViewItem.logTab = "botty-stream" }
             }
 
@@ -4957,8 +4631,8 @@ Panel {
               iconText: "󰈙"
               text: "Inspected"
               selected: logsViewItem.logTab === "inspected"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(9)
               onClicked: { logsViewItem.logTab = "inspected" }
             }
 
@@ -4967,18 +4641,18 @@ Panel {
             Button {
               iconText: "󰑐"
               tooltipText: "Refresh logs"
-              implicitWidth: Style.space(32)
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(11)
+              implicitWidth: Style.space(26)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(10)
               onClicked: root.fetchLogs()
             }
 
             Button {
               iconText: "󰆏"
               tooltipText: "Copy active view to clipboard"
-              implicitWidth: Style.space(32)
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(11)
+              implicitWidth: Style.space(26)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(10)
               onClicked: {
                 var contentToCopy = ""
                 if (logsViewItem.logTab === "hermes-trace") {
@@ -4999,9 +4673,9 @@ Panel {
             Button {
               iconText: "󰆴"
               tooltipText: "Clear botty.log"
-              implicitWidth: Style.space(32)
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(11)
+              implicitWidth: Style.space(26)
+              implicitHeight: Style.space(26)
+              fontSize: Style.space(10)
               onClicked: root.clearLogsNow()
             }
           }
@@ -5122,14 +4796,17 @@ Panel {
                   anchors.fill: parent
                   anchors.margins: Style.space(8)
                   clip: true
+                  ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
 
                   ListView {
                     id: traceList
                     model: logsViewItem.traceSteps
-                    spacing: Style.space(10)
+                    spacing: Style.space(6)
 
                     delegate: Item {
-                      width: traceList.width
+                      // Leave a gutter so the ScrollView's scrollbar never
+                      // covers the card's right edge.
+                      width: traceList.width - Style.space(10)
                       implicitHeight: stepCard.implicitHeight + Style.space(4)
 
                       BorderSurface {
@@ -5146,8 +4823,8 @@ Panel {
                           anchors.left: parent.left
                           anchors.right: parent.right
                           anchors.top: parent.top
-                          anchors.margins: Style.space(7)
-                          spacing: Style.space(6)
+                          anchors.margins: Style.space(5)
+                          spacing: Style.space(4)
 
                           // Step Header
                           RowLayout {
@@ -5156,7 +4833,7 @@ Panel {
 
                             Text {
                               textFormat: Text.PlainText
-                              text: modelData.role === "user" ? "󰀕 USER QUERY" : (modelData.role === "tool" ? ("󰘦 TOOL OUTPUT (" + (modelData.tool_name || "tool") + ")") : "🐼 HERMES ASSISTANT")
+                              text: modelData.role === "user" ? "USER" : (modelData.role === "tool" ? ("TOOL · " + (modelData.tool_name || "tool")) : "ASSISTANT")
                               font.family: "JetBrainsMono Nerd Font"
                               font.pixelSize: Style.space(10)
                               font.bold: true
@@ -5193,7 +4870,7 @@ Panel {
 
                               Text {
                                 textFormat: Text.PlainText
-                                text: "󰌵 MODEL REASONING & THOUGHT TRACE:"
+                                text: "REASONING:"
                                 font.family: "JetBrainsMono Nerd Font"
                                 font.pixelSize: Style.space(9)
                                 font.bold: true
@@ -5203,10 +4880,10 @@ Panel {
                               }
 
                               TextEdit {
-                                text: modelData.reasoning || ""
+                                text: logsViewItem.truncText(modelData.reasoning || "", 600)
                                 textFormat: TextEdit.PlainText
                                 font.family: "JetBrainsMono Nerd Font"
-                                font.pixelSize: Style.space(10)
+                                font.pixelSize: Style.space(9)
                                 color: root.foreground
                                 wrapMode: TextEdit.Wrap
                                 Layout.fillWidth: true
@@ -5251,10 +4928,10 @@ Panel {
                                 }
 
                                 TextEdit {
-                                  text: typeof modelData.arguments === "object" ? JSON.stringify(modelData.arguments, null, 2) : String(modelData.arguments || "")
+                                  text: logsViewItem.truncText(typeof modelData.arguments === "object" ? JSON.stringify(modelData.arguments) : String(modelData.arguments || ""), 500)
                                   textFormat: TextEdit.PlainText
                                   font.family: "JetBrainsMono Nerd Font"
-                                  font.pixelSize: Style.space(10)
+                                  font.pixelSize: Style.space(9)
                                   color: root.foreground
                                   wrapMode: TextEdit.Wrap
                                   Layout.fillWidth: true
@@ -5271,11 +4948,11 @@ Panel {
                           // Main Content Text
                           TextEdit {
                             visible: Boolean(modelData.content)
-                            text: modelData.content || ""
+                            text: logsViewItem.truncText(modelData.content || "", 1500)
                             textFormat: TextEdit.PlainText
                             wrapMode: TextEdit.Wrap
                             font.family: modelData.role === "tool" ? "JetBrainsMono Nerd Font" : root.fontFamily
-                            font.pixelSize: modelData.role === "tool" ? Style.space(10) : Style.font.body
+                            font.pixelSize: Style.space(10)
                             color: root.foreground
                             Layout.fillWidth: true
                             readOnly: true
@@ -5308,10 +4985,11 @@ Panel {
               anchors.fill: parent
               anchors.margins: Style.space(8)
               clip: true
+              ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
 
               TextEdit {
                 id: logDisplayArea
-                width: parent.width
+                width: parent.width - Style.space(10)
                 text: {
                   if (logsViewItem.logTab === "hermes-agent") {
                     return root.logsData.hermes_agent_log || "(Hermes agent.log is empty or not yet generated)"
@@ -5327,7 +5005,7 @@ Panel {
                 textFormat: TextEdit.PlainText
                 wrapMode: TextEdit.Wrap
                 font.family: "JetBrainsMono Nerd Font"
-                font.pixelSize: Style.space(11)
+                font.pixelSize: Style.space(10)
                 color: root.foreground
                 readOnly: true
                 selectByMouse: true

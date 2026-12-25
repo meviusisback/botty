@@ -29,7 +29,7 @@ class TestEngineList(unittest.TestCase):
     def test_all_local_engines_are_exposed(self):
         engines = botty_backend.get_agent_engines()["engines"]
         ids = [e["id"] for e in engines]
-        self.assertEqual(ids, ["hermes", "omp", "opencode", "pi", "claude", "codex"])
+        self.assertEqual(ids, ["omarchy-default", "hermes", "omp", "opencode", "pi", "claude", "codex"])
 
     def test_all_listed_engines_can_be_selected(self):
         for engine in botty_backend.ENGINE_IDS:

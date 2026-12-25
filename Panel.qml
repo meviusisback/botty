@@ -75,6 +75,8 @@ Panel {
   property string askPendingPayload: ""
   property string toastText: ""
   property real pulseOpacity: 1.0
+  property double nowTick: Date.now()
+  readonly property int maxHistoryMessages: 1000
 
   readonly property bool isProcessing: (rawStatus && rawStatus.state === "working") || askProc.running
 
@@ -151,10 +153,20 @@ Panel {
     if (Array.isArray(data.memories)) root.memoriesData = data.memories
     if (Array.isArray(data.skills)) root.skillsData = data.skills
     if (data.history && Array.isArray(data.history.messages)) {
-      root.historyData = data.history
-      root.historyRev = data.history.rev || 0
+      var h = root.clampHistory(data.history)
+      root.historyData = h
+      root.historyRev = h.rev || 0
       Qt.callLater(root.scrollChatToEnd)
     }
+  }
+
+  function clampHistory(data) {
+    if (!data || !Array.isArray(data.messages)) return data
+    if (data.messages.length <= root.maxHistoryMessages) return data
+    var copy = Object.assign({}, data)
+    copy.messages = data.messages.slice(-root.maxHistoryMessages)
+    copy.truncated = true
+    return copy
   }
 
   function refresh() {
@@ -209,7 +221,7 @@ Panel {
   }
 
   function cardIsApprovable(m) {
-    var now = Date.now() / 1000
+    var now = (root.nowTick || Date.now()) / 1000
     if (!m) return false
     if (!m.id) return false
     if (m.sandbox_approved_at || m.sandbox_denied_at || !m.sandbox_token) return false
@@ -237,9 +249,16 @@ Panel {
     return null
   })()
 
+  function findMessageById(messageId) {
+    var id = String(messageId || "")
+    var msgs = (root.historyData && root.historyData.messages) || []
+    for (var i = 0; i < msgs.length; i++)
+      if (msgs[i] && String(msgs[i].id || "") === id) return msgs[i]
+    return null
+  }
   function approveSandboxBypass(messageId) {
     if (!messageId) { root.showToast("This card has no approval id. Re-run the task for a fresh card."); return }
-    var card = root.pendingPermissionCard
+    var card = root.findMessageById(messageId) || root.pendingPermissionCard
     root.sendQuery(card && card.sandbox_mode === true
                      ? "I approve this action. Please bypass the sandbox and execute the proposed changes."
                      : "I approve this action. Please carry out exactly the proposed changes.",
@@ -247,7 +266,7 @@ Panel {
   }
   function denySandboxRequest(messageId) {
     if (!messageId) return
-    var card = root.pendingPermissionCard
+    var card = root.findMessageById(messageId) || root.pendingPermissionCard
     root.sendQuery(card && card.sandbox_mode === true
                      ? "Do not execute these changes. Keep the environment sandboxed."
                      : "Do not execute these changes.",
@@ -384,7 +403,13 @@ Panel {
   }
   function clearChat() {
     if (root.isProcessing) return
-    root.runBackend(["clear"], function () { root.refresh() })
+    root.runBackend(["clear"], function (out) {
+      try {
+        var d = JSON.parse(out || "{}")
+        if (d && d.ok === false && d.error) root.showToast(String(d.error))
+      } catch (e) {}
+      root.refresh()
+    })
   }
 
   // ── Settings and memories ─────────────────────────────────────────────────
@@ -475,6 +500,13 @@ Panel {
     onTriggered: root.focusPrompt()
   }
   Timer {
+    id: expiryTick
+    interval: 30000
+    repeat: true
+    running: true
+    onTriggered: root.nowTick = Date.now()
+  }
+  Timer {
     id: toastTimer
     interval: 6000
     repeat: false
@@ -544,11 +576,14 @@ Panel {
     onFileChanged: reload()
     onLoaded: {
       try {
-        var d = JSON.parse(text() || "{}")
+        var raw = text() || ""
+        if (raw.length > 4000000) return
+        var d = JSON.parse(raw)
         if (d && Array.isArray(d.messages)) {
-          var changed = !root.historyData || d.rev !== root.historyRev || d.messages.length !== ((root.historyData.messages || []).length)
-          root.historyData = d
-          root.historyRev = d.rev || 0
+          var h = root.clampHistory(d)
+          var changed = !root.historyData || h.rev !== root.historyRev || h.messages.length !== ((root.historyData.messages || []).length)
+          root.historyData = h
+          root.historyRev = h.rev || 0
           if (changed) Qt.callLater(root.scrollChatToEnd)
         }
       } catch (e) {}
@@ -562,7 +597,14 @@ Panel {
       id: runnerProc
       property string stdinPayload: ""
       property var doneCb: null
+      property int timeoutMs: 300000
       workingDirectory: root.pluginDir
+      function finishRun(out) {
+        if (!runnerProc.doneCb) return
+        var cb = runnerProc.doneCb
+        runnerProc.doneCb = null
+        Qt.callLater(function () { if (cb) cb(out); runnerProc.destroy() })
+      }
       onStarted: {
         if (stdinPayload.length > 0) {
           runnerProc.write(stdinPayload)
@@ -572,17 +614,37 @@ Panel {
       stdout: StdioCollector {
         waitForEnd: false
         onTextChanged: {
-          if (text.length > 4000000) { runnerProc.signal(9); runnerProc.running = false }
+          if (text.length > 4000000) {
+            runnerProc.signal(9)
+            runnerProc.running = false
+            runnerProc.finishRun("")
+          }
         }
         onStreamFinished: {
-          var out = text || ""
-          var cb = runnerProc.doneCb
-          Qt.callLater(function () { if (cb) cb(out); runnerProc.destroy() })
+          runnerProc.finishRun(text || "")
         }
       }
       stderr: StdioCollector {
         waitForEnd: false
-        onTextChanged: { if (text.length > 200000) { runnerProc.signal(9); runnerProc.running = false } }
+        onTextChanged: {
+          if (text.length > 200000) {
+            runnerProc.signal(9)
+            runnerProc.running = false
+            runnerProc.finishRun("")
+          }
+        }
+      }
+      property Timer watchdog: Timer {
+        interval: runnerProc.timeoutMs
+        running: runnerProc.running
+        repeat: false
+        onTriggered: {
+          if (runnerProc.running) {
+            runnerProc.signal(9)
+            runnerProc.running = false
+            runnerProc.finishRun("")
+          }
+        }
       }
     }
   }

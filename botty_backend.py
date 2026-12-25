@@ -52,13 +52,14 @@ def _ensure_dir(path: Path, mode: int = 0o700) -> None:
         pass
 
 
-_ensure_dir(BOTTY_DATA_DIR)
-
+# Directories are created lazily by writers: importing the module (tests, CLI
+# status) must not touch the user's real data dir before paths are patched.
 CONFIG_FILE = BOTTY_DATA_DIR / "config.json"
 STATUS_FILE = BOTTY_DATA_DIR / "status.json"
 HISTORY_FILE = BOTTY_DATA_DIR / "history.json"
 LOCK_FILE = BOTTY_DATA_DIR / "running.pid"
 HISTORY_LOCK_FILE = BOTTY_DATA_DIR / ".history.lock"
+RESET_STATE_FILE = BOTTY_DATA_DIR / "reset_state.json"
 
 _lock_state = threading.local()
 _history_rlock = threading.RLock()
@@ -69,7 +70,7 @@ def _exclusive_file_lock():
     releases flock on process death). Also holds the process-wide RLock so
     manual users get the same ordering as @_synchronized (RLock then flock).
     Returns the handle; caller must use _release_file_lock."""
-    BOTTY_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_dir(BOTTY_DATA_DIR)
     _history_rlock.acquire()
     fh = None
     try:
@@ -161,8 +162,19 @@ def _acquire_pid_file(path: Path) -> bool:
     the stale case automatic.
     """
     try:
-        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+        _ensure_dir(BOTTY_DATA_DIR)
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            os.close(fd)
+            return False
+        os.fchmod(fd, 0o600)
     except OSError:
+        try:
+            if 'fd' in locals():
+                os.close(fd)
+        except OSError:
+            pass
         return False
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -252,7 +264,6 @@ def _bump_history_rev(history: Dict[str, Any]) -> int:
 BOTTY_LOG_FILE = BOTTY_DATA_DIR / "botty.log"
 
 SCREENSHOT_DIR = BOTTY_DATA_DIR / "captures"
-_ensure_dir(SCREENSHOT_DIR)
 MAX_CAPTURES = 20  # newest screen/clipboard PNGs kept in captures/
 # Clipboard offers are attacker-influencable: never buffer one whole.
 MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024
@@ -352,12 +363,11 @@ def strip_hermes_profile_args(argv: List[str]) -> List[str]:
 
 
 def _hermes_profile_failure(run: Dict[str, Any]) -> bool:
-    """True when a hermes run died on the botty profile before producing output.
+    """True when a hermes run failed before starting on the botty profile.
 
-    Only startup-class failures qualify — the process never spawned, Hermes
-    complained about the profile, or it was terminated by a signal with no
-    output — so the retry on the default profile cannot re-execute a turn
-    that already ran. A timeout keeps its own path (work may have happened).
+    Only startup-class failures qualify — the process never spawned, or Hermes
+    complained about the profile before producing output. A timeout, signal kill
+    or any run with stdout may have executed tools and must never be replayed.
     """
     if run.get("stdout") or run.get("timed_out"):
         return False
@@ -365,10 +375,7 @@ def _hermes_profile_failure(run: Dict[str, Any]) -> bool:
         return True
     text = ((run.get("stderr") or "") + (run.get("stdout") or "")
             + (run.get("error") or "")).lower()
-    if "profile" in text:
-        return True
-    returncode = run.get("returncode")
-    return isinstance(returncode, int) and returncode < 0
+    return "profile" in text
 
 
 def hermes_session_exists(name: str) -> bool:
@@ -447,17 +454,48 @@ OMARCHY_AGENT_TO_ENGINE = {
 OMARCHY_DEFAULTABLE_AGENTS = ("hermes", "omp", "opencode", "pi", "claude", "codex")
 
 
+def _read_json_bounded(path: Path, default: Any, log_oversize: bool = False) -> Any:
+    """Read local JSON through one O_NOFOLLOW fd: regular file, bounded, no FIFO hang."""
+    fd = -1
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return default
+        if st.st_size > MAX_STATE_FILE_BYTES:
+            if log_oversize:
+                append_botty_log(f"STATE: {path.name} is larger than "
+                                 f"{MAX_STATE_FILE_BYTES} bytes; using the default")
+            return default
+        chunks = []
+        total = 0
+        while total <= MAX_STATE_FILE_BYTES:
+            chunk = os.read(fd, min(65536, MAX_STATE_FILE_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_STATE_FILE_BYTES:
+            if log_oversize:
+                append_botty_log(f"STATE: {path.name} is larger than "
+                                 f"{MAX_STATE_FILE_BYTES} bytes; using the default")
+            return default
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except Exception:
+        return default
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _read_bounded_json(path: Path, default=None):
     """Read a local JSON cache defensively: bounded size, never raises."""
     if default is None:
         default = {}
-    try:
-        if not path.exists() or path.stat().st_size > MAX_STATE_FILE_BYTES:
-            return default
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
+    return _read_json_bounded(path, default)
 
 # Redaction patterns for security
 REDACTION_PATTERNS = [
@@ -1458,11 +1496,11 @@ def strip_reasoning(text: str) -> str:
     t = str(text)
     # Strip ANSI escape sequences
     t = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", t)
+    t = re.sub(r"<[\u200b]?think>.*?(?:<[\u200b]?/think>|$)", "", t, flags=re.DOTALL | re.IGNORECASE)
+    t = re.sub(r"<[\u200b]?scratchpad>.*?(?:<[\u200b]?/scratchpad>|$)", "", t, flags=re.DOTALL | re.IGNORECASE)
     t = re.sub(r"<thought>.*?(?:</thought>|$)", "", t, flags=re.DOTALL | re.IGNORECASE)
-    t = re.sub(r" thinking.*?(?:</think>|$)", "", t, flags=re.DOTALL | re.IGNORECASE)
     t = re.sub(r"<reasoning>.*?(?:</reasoning>|$)", "", t, flags=re.DOTALL | re.IGNORECASE)
     t = re.sub(r"<antThinking>.*?(?:</antThinking>|$)", "", t, flags=re.DOTALL | re.IGNORECASE)
-    t = re.sub(r"<scratchpad>.*?(?:</scratchpad>|$)", "", t, flags=re.DOTALL | re.IGNORECASE)
     t = re.sub(r"<reflection>.*?(?:</reflection>|$)", "", t, flags=re.DOTALL | re.IGNORECASE)
     t = re.sub(r"^(?:Thinking Process|Thought|Reasoning):\s*.*?(?=\n\n|\n[A-Z]|$)", "", t, flags=re.DOTALL | re.IGNORECASE)
     t = strip_cli_notices(t)
@@ -1472,23 +1510,12 @@ MAX_STATE_FILE_BYTES = 16 * 1024 * 1024
 
 
 def load_json_file(path: Path, default: Any) -> Any:
-    if not path.exists():
-        return default
-    try:
-        # Stat before reading: history.json is re-read on every status poll, so a
-        # runaway file would be materialised and parsed every couple of seconds.
-        if path.stat().st_size > MAX_STATE_FILE_BYTES:
-            append_botty_log(f"STATE: {path.name} is larger than "
-                             f"{MAX_STATE_FILE_BYTES} bytes; using the default")
-            return default
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
+    return _read_json_bounded(path, default, log_oversize=True)
 
 def save_json_file(path: Path, data: Any) -> None:
     # Security (M2): unique tmp per writer so concurrent saves cannot stomp a
     # shared .tmp file; atomic replace keeps readers off torn documents.
+    _ensure_dir(path.parent)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
@@ -1591,10 +1618,10 @@ def inspect_file(filepath: str) -> Dict[str, Any]:
     )
     _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx",
                              ".ppk", ".ovpn", ".age", ".vault", ".env")
-    _SENSITIVE_NAMES = {".env", "credentials.json", "secrets.json", "id_rsa",
-                        "id_ed25519", "id_ecdsa", "id_dsa", ".netrc", "_netrc",
-                        ".git-credentials", ".npmrc", ".pypirc", "auth.json",
-                        "hosts.yml"}
+    _SENSITIVE_NAMES = {".env", ".envrc", "credentials.json", "secrets.json",
+                        "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc",
+                        "_netrc", ".git-credentials", ".npmrc", ".pypirc",
+                        "auth.json", "hosts.yml"}
     _SENSITIVE_SUBSTRINGS = ("secret", "credential", "passwd", "private")
     try:
         home_parts = Path.home().resolve().parts
@@ -1618,8 +1645,8 @@ def inspect_file(filepath: str) -> Dict[str, Any]:
     if p in (Path("/etc/shadow"), Path("/etc/gshadow")):
         return {"ok": False, "error": f"Refusing to read system credential file: {filepath}."}
     lname = p.name.lower()
-    if p.suffix.lower() in _SENSITIVE_SUFFIXES or p.name in _SENSITIVE_NAMES \
-            or p.name.endswith(".env") or ".env." in p.name \
+    if p.suffix.lower() in _SENSITIVE_SUFFIXES or lname in _SENSITIVE_NAMES \
+            or lname.endswith(".env") or ".env." in lname \
             or any(s in lname for s in _SENSITIVE_SUBSTRINGS):
         return {"ok": False, "error": f"Refusing to read likely-credential file: {filepath}. Paste a redacted snippet instead."}
 
@@ -2373,12 +2400,41 @@ def set_status(state: str, headline: str = "", last_query: str = "",
     save_json_file(STATUS_FILE, current)
 
 
+MAX_MEMORY_FILE_BYTES = 2 * 1024 * 1024
+
+
 def _read_memory_entries(path: Path) -> List[str]:
+    """Read a memory file through one owner-only, no-follow, bounded fd."""
+    fd = -1
     try:
-        content = path.read_text(encoding="utf-8")
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_MEMORY_FILE_BYTES:
+            return []
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        chunks = []
+        total = 0
+        while total <= MAX_MEMORY_FILE_BYTES:
+            chunk = os.read(fd, min(65536, MAX_MEMORY_FILE_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_MEMORY_FILE_BYTES:
+            return []
+        content = b"".join(chunks).decode("utf-8", "replace")
+        return [e.strip() for e in content.split("§") if e.strip()]
     except OSError:
         return []
-    return [e.strip() for e in content.split("§") if e.strip()]
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def count_memories() -> int:
@@ -2408,6 +2464,7 @@ def _write_private_file(path: Path, text: str) -> None:
     """
     # Write THROUGH the validated descriptor: re-opening the path afterwards let a
     # symlink swapped in between the two calls redirect the prompt.
+    _ensure_dir(path.parent)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     try:
         os.fchmod(fd, 0o600)  # an existing inode keeps its old mode otherwise
@@ -2421,6 +2478,7 @@ def append_botty_log(entry: str) -> None:
     # Security (L2): logs carry pasted queries and agent output; redact secret
     # patterns on every write (idempotent on ordinary text).
     try:
+        _ensure_dir(BOTTY_DATA_DIR)
         entry = redact_secrets(entry)
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
         try:
@@ -2561,8 +2619,12 @@ def get_targeted_situation_context() -> Dict[str, Any]:
             # Check Git
             if cwd and (Path(cwd) / ".git").exists():
                 try:
-                    r_br = subprocess.run(["git", "-C", cwd, "branch", "--show-current"], capture_output=True, text=True, timeout=0.5)
-                    r_st = subprocess.run(["git", "-C", cwd, "status", "--short"], capture_output=True, text=True, timeout=0.5)
+                    git_safe = ["git", "-C", cwd, "-c", "core.fsmonitor=false",
+                                "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat"]
+                    r_br = subprocess.run(git_safe + ["branch", "--show-current"],
+                                          capture_output=True, text=True, timeout=0.5)
+                    r_st = subprocess.run(git_safe + ["status", "--short"],
+                                          capture_output=True, text=True, timeout=0.5)
                     br = r_br.stdout.strip() or "detached"
                     st_lines = [l for l in r_st.stdout.strip().splitlines() if l.strip()]
                     git_data = {
@@ -2701,6 +2763,7 @@ def format_situation_prompt(ctx: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 def capture_screen(mode: str = "activewindow") -> Dict[str, Any]:
+    _ensure_dir(SCREENSHOT_DIR)
     timestamp = int(time.time() * 1000)
     capture_path = SCREENSHOT_DIR / f"capture_{timestamp}.png"
     
@@ -3211,15 +3274,44 @@ def _ask_refused(message: str, engine: str = "", model: str = "") -> Dict[str, A
 
 def get_history(limit: int = 200) -> Dict[str, Any]:
     """Windowed history for the UI; raw_output is not stored and the tail is bounded."""
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 200
+    if limit <= 0:
+        limit = 200
+    limit = min(limit, 400)
     history = _load_history_migrated()
     if not isinstance(history, dict):
         history = {"session_id": "botty-widget", "messages": []}
     msgs = history.get("messages", [])
-    if limit and isinstance(msgs, list) and len(msgs) > limit:
+    if isinstance(msgs, list) and len(msgs) > limit:
         history = dict(history)
         history["messages"] = msgs[-limit:]
         history["truncated"] = True
     return {"ok": True, "history": history}
+
+
+def _reset_pending() -> bool:
+    state = load_json_file(RESET_STATE_FILE, {})
+    return isinstance(state, dict) and bool(state.get("reset_pending"))
+
+
+def _apply_pending_reset() -> Optional[str]:
+    """Retry a failed Clear reset; returns None when clean or still-failing error."""
+    if not _reset_pending():
+        return None
+    res = reset_hermes_session(HERMES_SESSION_NAME)
+    if isinstance(res, dict) and res.get("ok"):
+        try:
+            RESET_STATE_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        append_botty_log("CLEAR: pending Hermes session reset completed")
+        return None
+    err = str((res or {}).get("error") or "unknown error")
+    append_botty_log(f"CLEAR: pending Hermes session reset still failing: {err}")
+    return err
 
 
 @_synchronized
@@ -3227,15 +3319,57 @@ def clear_history() -> Dict[str, Any]:
     if _ask_live():
         return {"ok": False, "error": "Botty is processing a request. Wait for the answer, then clear."}
     prior = load_json_file(HISTORY_FILE, {})
-    old_rev = int(prior.get("rev", 0) or 0) if isinstance(prior, dict) else 0
+    try:
+        old_rev = int(prior.get("rev", 0) or 0) if isinstance(prior, dict) else 0
+    except (TypeError, ValueError):
+        old_rev = 0
+    prior_reset_state = load_json_file(RESET_STATE_FILE, None)
+    # Arm the reset guard BEFORE wiping history, so a crash/failure after the wipe
+    # cannot let the next ask resume the conversation the user just cleared.
+    try:
+        save_json_file(RESET_STATE_FILE, {"reset_pending": True, "timestamp": int(time.time())})
+    except Exception as e:
+        msg = f"Could not prepare the clear: {e}. Nothing was changed."
+        try:
+            set_status("error", headline="Clear failed", last_error=msg)
+        except Exception:
+            pass
+        return {"ok": False, "history_cleared": False, "session_reset": False,
+                "error": msg, "message": msg}
     history = {"session_id": "botty-widget", "messages": [], "rev": old_rev + 1}
-    save_json_file(HISTORY_FILE, history)
+    try:
+        save_json_file(HISTORY_FILE, history)
+    except Exception as e:
+        try:
+            if isinstance(prior_reset_state, dict) and prior_reset_state:
+                save_json_file(RESET_STATE_FILE, prior_reset_state)
+            else:
+                RESET_STATE_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+        msg = f"Could not clear the chat: {e}. Nothing was changed."
+        try:
+            set_status("error", headline="Clear failed", last_error=msg)
+        except Exception:
+            pass
+        return {"ok": False, "history_cleared": False, "session_reset": False,
+                "error": msg, "message": msg}
     reset_res = reset_hermes_session(HERMES_SESSION_NAME)
     if not (isinstance(reset_res, dict) and reset_res.get("ok")):
         err = str((reset_res or {}).get("error") or "unknown error")
-        msg = f"History cleared, but the Hermes session reset failed: {err}."
-        set_status("error", headline="Chat cleared, session reset failed", last_error=msg)
-        return {"ok": False, "history_cleared": True, "session_reset": False, "error": msg}
+        msg = (f"History cleared, but the Hermes session reset failed: {err}. "
+               "Messages are paused until the reset succeeds; run Clear again or fix the session database.")
+        try:
+            set_status("error", headline="Chat cleared, session reset failed", last_error=msg)
+            append_botty_log(f"CLEAR: {msg}")
+        except Exception:
+            pass
+        return {"ok": False, "history_cleared": True, "session_reset": False,
+                "error": msg, "message": msg}
+    try:
+        RESET_STATE_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
     set_status("idle", headline="Ready", last_query="", last_error="")
     return {"ok": True, "message": "History cleared and session reset"}
 
@@ -3290,6 +3424,15 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     if not _acquire_ask_lock():
         return _ask_refused("Botty is already processing a request. Wait for the "
                             "current answer.")
+
+    if _reset_pending():
+        reset_err = _apply_pending_reset()
+        if reset_err is not None:
+            _release_ask_lock()
+            return _ask_refused(
+                "Messages are paused: the previous Clear could not reset the Hermes "
+                f"session ({reset_err}). Run Clear again or repair the session database, "
+                "then retry. Nothing was sent to the model.")
 
     approved_scope = ""
     approval_claimed = False
@@ -3512,6 +3655,16 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
         )
         _release_ask_lock()
         return _ask_refused(err_msg, engine=engine, model=selected_model)
+    if is_sandboxed and engine == "hermes":
+        enforcement_state = hermes_approval_enforcement().get("effective", "unknown")
+        if enforcement_state != "enforced":
+            err_msg = (
+                "Sandboxed mode is not technically enforced: the Hermes approval gate "
+                f"is {enforcement_state}. Repair the Hermes approvals config, switch "
+                "Sandbox off, or approve an explicit card run."
+            )
+            _release_ask_lock()
+            return _ask_refused(err_msg, engine=engine, model=selected_model)
 
     # Per-run name: two overlapping runs must never share one prompt file.
     query_tmp = BOTTY_DATA_DIR / (
@@ -4201,6 +4354,7 @@ def copy_to_clipboard(text: str) -> Dict[str, Any]:
         return {"ok": False, "error": str(e)}
 
 def get_clipboard_image() -> Dict[str, Any]:
+    _ensure_dir(SCREENSHOT_DIR)
     timestamp = int(time.time() * 1000)
     clip_path = SCREENSHOT_DIR / f"clip_{timestamp}.png"
     try:

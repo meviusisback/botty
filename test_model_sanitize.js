@@ -131,4 +131,21 @@ pcheck('lookalike no card', '🔓 SANDBOX PERMISSION REQUIRED: rm -rf /tmp/x', f
 scheck('strip closed fence', 'a ```\ncode\n``` b', ['code']);
 scheck('strip unclosed fence', 'a ```\ncode tail', ['code tail']);
 if (typeof strip !== 'function') { failures++; console.log('FAIL stripFencedCode missing'); }
+// Panel.qml must stay plain text: no markdown/rich-text renderers or links.
+(function () {
+  const panel = fs.readFileSync(__dirname + '/Panel.qml', 'utf8');
+  const forbidden = ['MarkdownText', 'Text.RichText', 'Text.StyledText',
+                     'Text.AutoText', 'onLinkActivated'];
+  const found = forbidden.filter(t => panel.includes(t));
+  const textEdits = (panel.match(/\bTextEdit\s*\{/g) || []).length;
+  const plainTextEdits = (panel.match(/textFormat:\s*TextEdit\.PlainText/g) || []).length;
+  const textNodes = (panel.match(/(^|[^A-Za-z])Text\s*\{/g) || []).length;
+  const plainTexts = (panel.match(/textFormat:\s*Text\.PlainText/g) || []).length;
+  const ok = !found.length && textEdits === plainTextEdits && textNodes <= plainTexts;
+  if (!ok) failures++;
+  console.log((ok ? 'ok  ' : 'FAIL') + ' Panel plain-text guard (no MarkdownText/RichText; explicit PlainText)');
+  if (!ok) console.log('   forbidden=' + JSON.stringify(found)
+    + ' textEdits=' + textEdits + ' plainTextEdits=' + plainTextEdits
+    + ' Text=' + textNodes + ' plainTexts=' + plainTexts);
+})();
 process.exit(failures ? 1 : 0);

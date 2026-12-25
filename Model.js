@@ -58,31 +58,28 @@ function statusBadgeText(state, headline) {
 function stripReasoning(text) {
   if (!text) return ""
   var t = String(text)
-  t = t.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "")
+  t = t.replace(/<[\u200B]?think>[\s\S]*?(?:<[\u200B]?\/think>|$)/gi, "")
+  t = t.replace(/<[\u200B]?scratchpad>[\s\S]*?(?:<[\u200B]?\/scratchpad>|$)/gi, "")
   t = t.replace(/<thought>[\s\S]*?(?:<\/thought>|$)/gi, "")
   t = t.replace(/<reasoning>[\s\S]*?(?:<\/reasoning>|$)/gi, "")
   t = t.replace(/<antThinking>[\s\S]*?(?:<\/antThinking>|$)/gi, "")
-  t = t.replace(/<scratchpad>[\s\S]*?(?:<\/scratchpad>|$)/gi, "")
   t = t.replace(/<reflection>[\s\S]*?(?:<\/reflection>|$)/gi, "")
   t = t.replace(/^(?:Thinking Process|Thought|Reasoning):\s*[\s\S]*?(?=\n\n|\n[A-Z]|$)/gi, "")
   return t.trim()
 }
 
 /**
- * Sanitizes message text before display. Agent output is rendered as PLAIN TEXT
- * by the panel; this keeps the visible text tidy and is a second layer.
+ * Sanitizes message text before display. Panel.qml renders agent output as
+ * PLAIN TEXT; this sanitizer is a second layer for tidying text.
  *
  * Security policy (marketplace review F5):
- * - NO raw HTML passes through: every `<...>` tag (including `<a>` and `<img>`,
- *   which the old allowlist kept) is escaped to literal text. Raw `<img>` would
- *   make MarkdownText fetch remote images on display (tracking/exfiltration
- *   beacon); raw `<a href=...>` could carry javascript:/file: handlers.
+ * - NO raw HTML passes through: every `<...>` tag (including `<a>` and `<img>`)
+ *   is escaped to literal text so a rich-text renderer could never fetch remote
+ *   images or honor javascript:/file: handlers.
  * - Markdown image syntax is stripped: inline `![alt](url)` and reference-style
- *   `![alt][ref]` both load remote images on render and are removed. Ordinary
- *   links `[text](url)` stay — they fire only on explicit user click, and
- * Agent output is rendered as PLAIN TEXT (Panel.qml), so nothing here is a
- * rendering control any more: this keeps the visible text tidy and stays a
- * second layer. The panel's guard test fails if markdown rendering returns.
+ *   `![alt][ref]` are removed; ordinary links require an explicit click.
+ * test_model_sanitize.js includes a static guard asserting Panel.qml contains
+ * no MarkdownText/RichText renderers and explicit PlainText formats.
  */
 /**
  * Removes every markdown image form, including alt/label text with BALANCED

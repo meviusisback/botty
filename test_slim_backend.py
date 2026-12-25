@@ -5,12 +5,23 @@ windowed history, engine resolution (Omarchy default + Hermes), the sandbox
 approval gate, situation context, memories/skills on the active profile, and
 the absence of dropped features (vault, compaction, proposals, dictation).
 """
+import atexit
 import json
+import os
 import re
+import shutil
+import stat
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+# Importing the backend calls _ensure_dir(BOTTY_DATA_DIR) once at module load.
+# Point HOME at a throwaway dir first so running the suite never touches the
+# developer's real ~/.local/share/botty.
+_TEST_HOME = tempfile.mkdtemp(prefix="botty-test-home-")
+os.environ["HOME"] = _TEST_HOME
+atexit.register(shutil.rmtree, _TEST_HOME, ignore_errors=True)
 
 import botty_backend as b
 
@@ -34,6 +45,7 @@ class Base(unittest.TestCase):
             "HISTORY_FILE": self.data / "history.json",
             "LOCK_FILE": self.data / "running.pid",
             "HISTORY_LOCK_FILE": self.data / ".history.lock",
+            "RESET_STATE_FILE": self.data / "reset_state.json",
             "BOTTY_LOG_FILE": self.data / "botty.log",
             "SCREENSHOT_DIR": self.captures,
             "HERMES_DIR": self.hermes,
@@ -162,9 +174,10 @@ class TestSnapshotAndHistory(Base):
     def test_history_is_capped(self):
         for i in range(405):
             b.add_history_message("user", f"m{i}")
-        hist = b.get_history(limit=0)["history"]
+        hist = b.get_history(limit=400)["history"]
         self.assertEqual(len(hist["messages"]), 400)
         self.assertEqual(hist["messages"][-1]["content"], "m404")
+        self.assertEqual(len(b.get_history(limit=0)["history"]["messages"]), 200)
 
     def test_clear_history_resets_and_refuses_while_busy(self):
         b.add_history_message("user", "hi")
@@ -172,6 +185,7 @@ class TestSnapshotAndHistory(Base):
             res = b.clear_history()
         self.assertTrue(res["ok"])
         self.assertEqual(b.get_history()["history"]["messages"], [])
+        self.assertFalse(b.RESET_STATE_FILE.exists())
         # busy: live ask lock
         b.LOCK_FILE.write_text(str(__import__("os").getpid()))
         try:
@@ -181,6 +195,47 @@ class TestSnapshotAndHistory(Base):
             rst.assert_not_called()
         finally:
             b.LOCK_FILE.unlink(missing_ok=True)
+
+    def test_clear_history_corrupt_rev_is_cleared(self):
+        b.HISTORY_FILE.write_text(json.dumps({
+            "session_id": "botty-widget", "messages": [{"role": "user", "content": "old"}],
+            "rev": "not-a-number"}), encoding="utf-8")
+        with mock.patch.object(b, "reset_hermes_session", return_value={"ok": True, "reset": True}):
+            res = b.clear_history()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(b.get_history()["history"]["messages"], [])
+
+    def test_clear_reset_failure_pauses_asks_until_retry_succeeds(self):
+        b.add_history_message("user", "SECRET_CLEARED_CONTENT")
+        with mock.patch.object(b, "reset_hermes_session",
+                               return_value={"ok": False, "error": "db locked"}):
+            res = b.clear_history()
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["history_cleared"])
+        self.assertFalse(res["session_reset"])
+        self.assertTrue(b._reset_pending())
+        with mock.patch.object(b, "run_bounded_process") as run, \
+             mock.patch.object(b, "send_system_notification", return_value=None), \
+             mock.patch.object(b, "reset_hermes_session",
+                               return_value={"ok": False, "error": "db locked"}):
+            refused = b.ask("next message")
+        self.assertFalse(refused["ok"])
+        self.assertIn("paused", refused["error"].lower())
+        self.assertIn("Nothing was sent", refused["error"])
+        run.assert_not_called()
+        res, calls = self.ask_fake([OK], patch=[
+            mock.patch.object(b, "reset_hermes_session", return_value={"ok": True, "reset": True})
+        ])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(b._reset_pending())
+
+    def test_get_history_limit_is_clamped(self):
+        for i in range(5):
+            b.add_history_message("user", f"m{i}")
+        self.assertEqual(len(b.get_history(-2)["history"]["messages"]), 5)
+        self.assertEqual(len(b.get_history(0)["history"]["messages"]), 5)
+        self.assertEqual(len(b.get_history(2)["history"]["messages"]), 2)
 
     def test_read_status_is_lockless_and_compact(self):
         b.HISTORY_LOCK_FILE.unlink(missing_ok=True)
@@ -368,6 +423,23 @@ class TestAskAndSandbox(Base):
         self.assertIn("old", res["error"].lower())
         fake.assert_not_called()
 
+    def test_signal_killed_empty_output_never_replays(self):
+        self.install_botty_profile()
+        killed = dict(OK, ok=False, returncode=-9, stdout="", stderr="")
+        res, calls = self.ask_fake([killed])
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(calls), 1)
+
+    def test_weakened_hermes_sandbox_is_refused(self):
+        self.install_botty_profile()
+        (self.botty_profile / "config.yaml").write_text(
+            "approvals:\n  mode: off\n", encoding="utf-8")
+        self.assertNotEqual(b.hermes_approval_enforcement()["effective"], "enforced")
+        res, calls = self.ask_fake([OK])
+        self.assertFalse(res["ok"])
+        self.assertIn("not technically enforced", res["error"])
+        self.assertEqual(calls, [])
+
     def test_sandboxed_non_hermes_is_refused(self):
         self.set_omarchy_agent("claude")
         res, calls = self.ask_fake([OK])
@@ -451,6 +523,41 @@ class TestSituationAndMemories(Base):
         res = b.get_skills()
         self.assertEqual(res["count"], 1)
         self.assertEqual(res["skills"][0]["name"], "my-skill")
+
+    def test_memory_reader_refuses_symlinks_fifos_and_tightens_permissions(self):
+        mem_dir = self.hermes / "memories"
+        mem_dir.mkdir(parents=True)
+        normal = mem_dir / "MEMORY.md"
+        normal.write_text("one\n§\ntwo\n", encoding="utf-8")
+        os.chmod(normal, 0o644)
+        self.assertEqual(b._read_memory_entries(normal), ["one", "two"])
+        self.assertEqual(stat.S_IMODE(normal.stat().st_mode), 0o600)
+        target = mem_dir / "target.txt"
+        target.write_text("secret", encoding="utf-8")
+        link = mem_dir / "link.md"
+        link.symlink_to(target)
+        self.assertEqual(b._read_memory_entries(link), [])
+        fifo = mem_dir / "fifo.md"
+        os.mkfifo(fifo)
+        self.assertEqual(b._read_memory_entries(fifo), [])
+
+    def test_json_reader_refuses_symlinks_and_fifos(self):
+        target = self.data / "target.json"
+        target.write_text('{"ok": true}', encoding="utf-8")
+        link = self.data / "link.json"
+        link.symlink_to(target)
+        self.assertEqual(b.load_json_file(link, {"fallback": True}), {"fallback": True})
+        fifo = self.data / "state.fifo"
+        os.mkfifo(fifo)
+        self.assertEqual(b.load_json_file(fifo, {"fallback": True}), {"fallback": True})
+
+    def test_inspect_file_denies_case_variants_and_envrc(self):
+        auth = self.data / "AUTH.JSON"
+        auth.write_text('{"token": "x"}', encoding="utf-8")
+        self.assertFalse(b.inspect_file(str(auth))["ok"])
+        envrc = self.data / ".envrc"
+        envrc.write_text("export SECRET=1\n", encoding="utf-8")
+        self.assertFalse(b.inspect_file(str(envrc))["ok"])
 
 
 if __name__ == "__main__":

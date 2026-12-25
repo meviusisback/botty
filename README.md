@@ -65,6 +65,8 @@ Agent request timeout is `request_timeout_seconds` in `~/.local/share/botty/conf
 | `hermes` CLI (or another configured Omarchy agent) | The agent engine Botty drives |
 | Python 3 | Botty backend (standard library only; `python3 -m botty_backend`) |
 | `grim` | Active-window screenshot |
+| `hyprctl` | Hyprland window/workspace context and IPC fallback |
+| `git` | Optional branch/status info in the Context chip |
 | `wl-clipboard` (`wl-copy`/`wl-paste`) | Clipboard image attach and copy-out |
 | `python3-gobject` + GTK 3 | Native file picker dialog |
 | `notify-send` or `omarchy-notification-send` | Desktop notifications |
@@ -75,8 +77,8 @@ Agent request timeout is `request_timeout_seconds` in `~/.local/share/botty/conf
 - Agent answers render as **plain text** (no Markdown/HTML interpretation), so crafted output cannot load remote images or spoof chrome.
 - Screen captures are written `0600` inside a `0700` folder and pruned to the newest 20.
 - Attachment inspection refuses symlinks, kernel pseudo-files, credential stores, private keys, and files over 5 MB.
-- The sandbox approval card publishes the exact scope that the single approved `--yolo` run receives; tokens are per turn and never leave the prompt.
-- Sandbox Mode is technically enforced only by Hermes; Botty refuses sandboxed runs on other agents and warns in Settings when the Hermes profile weakens its approval gate.
+- The sandbox approval card publishes the exact scope that the single approved `--yolo` run receives; per-turn tokens travel in the prompt and are stored in local history only to bind the card.
+- Sandbox Mode is technically enforced only by Hermes; Botty refuses sandboxed runs on other agents and when the Hermes profile weakens or obscures its approval gate, and Settings shows the current enforcement status.
 - Memory/skill writes are owner-only; memories live in the active Hermes profile.
 
 ## Configuration

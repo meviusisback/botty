@@ -1,0 +1,457 @@
+"""Regression tests for the slim Botty backend.
+
+Covers the retained core: profile resolution (botty -> default fallback),
+windowed history, engine resolution (Omarchy default + Hermes), the sandbox
+approval gate, situation context, memories/skills on the active profile, and
+the absence of dropped features (vault, compaction, proposals, dictation).
+"""
+import json
+import re
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import botty_backend as b
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        root = Path(self.td.name)
+        self.data = root / "data"
+        self.data.mkdir(parents=True, exist_ok=True)
+        self.captures = self.data / "captures"
+        self.captures.mkdir(parents=True, exist_ok=True)
+        self.hermes = root / "hermes"
+        self.botty_profile = self.hermes / "profiles" / "botty"
+        self.omarchy_agent = root / "omarchy" / "defaults" / "agent"
+
+        self.patched = {
+            "BOTTY_DATA_DIR": self.data,
+            "CONFIG_FILE": self.data / "config.json",
+            "STATUS_FILE": self.data / "status.json",
+            "HISTORY_FILE": self.data / "history.json",
+            "LOCK_FILE": self.data / "running.pid",
+            "HISTORY_LOCK_FILE": self.data / ".history.lock",
+            "BOTTY_LOG_FILE": self.data / "botty.log",
+            "SCREENSHOT_DIR": self.captures,
+            "HERMES_DIR": self.hermes,
+            "HERMES_BOTTY_DIR": self.botty_profile,
+            "HERMES_CONFIG_FILE": self.botty_profile / "config.yaml",
+            "HERMES_STATE_DB": self.botty_profile / "state.db",
+            "HERMES_BOTTY_STATE_DB": self.botty_profile / "state.db",
+            "HERMES_AUTH_FILE": self.hermes / "auth.json",
+            "HERMES_PROFILE_AUTH_FILE": self.botty_profile / "auth.json",
+            "HERMES_PROFILE_MODEL_CACHE": self.botty_profile / "provider_models_cache.json",
+            "OMARCHY_DEFAULT_AGENT_FILE": self.omarchy_agent,
+        }
+        self.orig = {name: getattr(b, name) for name in self.patched}
+        for name, val in self.patched.items():
+            setattr(b, name, val)
+
+    def tearDown(self):
+        for name, val in self.orig.items():
+            setattr(b, name, val)
+        self.td.cleanup()
+
+    def set_omarchy_agent(self, agent_id):
+        self.omarchy_agent.parent.mkdir(parents=True, exist_ok=True)
+        self.omarchy_agent.write_text(agent_id + "\n", encoding="utf-8")
+
+    def install_botty_profile(self):
+        self.botty_profile.mkdir(parents=True, exist_ok=True)
+
+    def write_memories(self, mem=None, user=None, base=None):
+        base = base or (self.hermes / "memories")
+        base.mkdir(parents=True, exist_ok=True)
+        if mem is not None:
+            (base / "MEMORY.md").write_text(mem, encoding="utf-8")
+        if user is not None:
+            (base / "USER.md").write_text(user, encoding="utf-8")
+        return base
+
+    def ask_fake(self, responses, patch=None):
+        """Run b.ask with scripted run_bounded_process results; returns (res, calls)."""
+        calls = []
+
+        def fake_run(cmd, **kw):
+            entry = {"cmd": list(cmd), "stdin": kw.get("stdin_text"), "kwargs": kw}
+            qf = None
+            if "--query-file" in cmd:
+                qf = Path(cmd[cmd.index("--query-file") + 1])
+                if qf.exists():
+                    entry["prompt"] = qf.read_text(encoding="utf-8")
+            else:
+                entry["prompt"] = kw.get("stdin_text") or ""
+            calls.append(entry)
+            idx = len(calls) - 1
+            if callable(responses):
+                return responses(cmd, kw, entry)
+            resp = responses[min(idx, len(responses) - 1)]
+            if callable(resp):
+                return resp(cmd, kw, entry)
+            return resp
+
+        ctx = [
+            mock.patch.object(b, "run_bounded_process", side_effect=fake_run),
+            mock.patch.object(b, "send_system_notification", return_value=None),
+            mock.patch.object(b, "hermes_session_exists", return_value=False),
+        ]
+        if patch:
+            ctx.extend(patch)
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for cm in ctx:
+                stack.enter_context(cm)
+            res = b.ask("hello")
+        return res, calls
+
+
+OK = {"ok": True, "returncode": 0, "stdout": "done", "stderr": "",
+      "timed_out": False, "output_truncated": False, "error": None, "spawned": True}
+
+
+class TestProfileResolution(Base):
+    def test_missing_botty_profile_uses_default_profile_and_stores(self):
+        self.assertFalse(b.botty_profile_exists())
+        self.assertIsNone(b.effective_hermes_profile())
+        self.assertEqual(b.hermes_profile_args(), [])
+        self.assertEqual(b._effective_hermes_memory_dir(), self.hermes / "memories")
+        self.assertEqual(b._effective_hermes_skills_dir(), self.hermes / "skills")
+        self.assertEqual(b._effective_hermes_state_db(), self.hermes / "state.db")
+        self.assertEqual(b._effective_hermes_config_file(), self.hermes / "config.yaml")
+
+    def test_installed_botty_profile_is_selected_when_present(self):
+        self.install_botty_profile()
+        self.assertEqual(b.effective_hermes_profile(), "botty")
+        self.assertEqual(b.hermes_profile_args(), ["-p", "botty"])
+        self.assertEqual(b._effective_hermes_memory_dir(), self.botty_profile / "memories")
+        self.assertEqual(b._effective_hermes_state_db(), self.botty_profile / "state.db")
+        self.assertEqual(b._effective_hermes_config_file(), self.botty_profile / "config.yaml")
+
+
+class TestSnapshotAndHistory(Base):
+    def test_snapshot_shape_and_no_dropped_payload(self):
+        self.set_omarchy_agent("hermes")
+        self.write_memories("one\n§\ntwo\n", "user fact\n")
+        s = b.get_snapshot()
+        self.assertTrue(s["ok"])
+        self.assertEqual(set(s.keys()),
+                         {"ok", "status", "config", "engines", "models", "memories", "skills", "history"})
+        self.assertEqual([e["id"] for e in s["engines"]], ["omarchy-default", "hermes"])
+        self.assertEqual(len(s["memories"]), 3)
+        self.assertEqual(s["status"]["active_engine"], "omarchy-default")
+        self.assertEqual(s["status"]["resolved_engine"], "hermes")
+        for dead in ("last_answer", "is_recording", "pending_proposals", "approved_proposals"):
+            self.assertNotIn(dead, s["status"])
+        self.assertNotIn("vault", json.dumps(s))
+
+    def test_history_window_and_revision(self):
+        b.add_history_message("user", "first")
+        b.add_history_message("assistant", "second")
+        hist = b.get_history(limit=1)["history"]
+        self.assertTrue(hist["truncated"])
+        self.assertEqual(len(hist["messages"]), 1)
+        self.assertEqual(hist["messages"][0]["content"], "second")
+        self.assertGreaterEqual(hist["rev"], 2)
+        msg = hist["messages"][0]
+        self.assertNotIn("raw_output", msg)
+        self.assertNotIn("actions", msg)
+
+    def test_history_is_capped(self):
+        for i in range(405):
+            b.add_history_message("user", f"m{i}")
+        hist = b.get_history(limit=0)["history"]
+        self.assertEqual(len(hist["messages"]), 400)
+        self.assertEqual(hist["messages"][-1]["content"], "m404")
+
+    def test_clear_history_resets_and_refuses_while_busy(self):
+        b.add_history_message("user", "hi")
+        with mock.patch.object(b, "reset_hermes_session", return_value={"ok": True, "reset": True}):
+            res = b.clear_history()
+        self.assertTrue(res["ok"])
+        self.assertEqual(b.get_history()["history"]["messages"], [])
+        # busy: live ask lock
+        b.LOCK_FILE.write_text(str(__import__("os").getpid()))
+        try:
+            with mock.patch.object(b, "reset_hermes_session") as rst:
+                res = b.clear_history()
+            self.assertFalse(res["ok"])
+            rst.assert_not_called()
+        finally:
+            b.LOCK_FILE.unlink(missing_ok=True)
+
+    def test_read_status_is_lockless_and_compact(self):
+        b.HISTORY_LOCK_FILE.unlink(missing_ok=True)
+        status = b.get_status()
+        self.assertFalse(b.HISTORY_LOCK_FILE.exists())
+        for key in ("state", "headline", "active_engine", "resolved_engine", "sandbox_mode",
+                    "memory_count", "skills_count", "hermes_profile"):
+            self.assertIn(key, status)
+
+
+class TestEnginesAndSettings(Base):
+    def test_resolve_omarchy_default_agents(self):
+        self.set_omarchy_agent("hermes")
+        self.assertEqual(b.resolve_engine("omarchy-default"), "hermes")
+        self.set_omarchy_agent("claude")
+        self.assertEqual(b.resolve_engine("omarchy-default"), "claude")
+        self.set_omarchy_agent("grok")
+        self.assertEqual(b.resolve_engine("omarchy-default"), "hermes")
+        self.assertEqual(b.resolve_engine("hermes"), "hermes")
+
+    def test_engine_switch_accepts_only_omarchy_default_and_hermes(self):
+        self.assertTrue(b.set_active_engine("hermes")["ok"])
+        self.assertTrue(b.set_active_engine("omarchy-default")["ok"])
+        self.assertFalse(b.set_active_engine("omp")["ok"])
+        self.assertEqual(b.get_active_engine(), "omarchy-default")
+
+    def test_models_catalog_empty_for_non_hermes_engines(self):
+        self.set_omarchy_agent("claude")
+        models = b.get_dynamic_engine_models("omarchy-default")
+        self.assertEqual(models["providers"], [])
+        self.assertEqual(b.get_active_model_for_engine("claude"), {"model": "", "provider": ""})
+
+    def test_set_model_writes_hermes_config_only(self):
+        self.install_botty_profile()
+        cfg = self.botty_profile / "config.yaml"
+        cfg.write_text("model:\n  default: old\n  provider: oldprov\n", encoding="utf-8")
+        res = b.set_model("new-model", "newprov")
+        self.assertTrue(res["ok"], res)
+        text = cfg.read_text(encoding="utf-8")
+        self.assertIn("default: new-model", text)
+        self.assertIn("provider: newprov", text)
+        self.assertFalse(b.set_model("m", "p", "claude")["ok"])
+        self.assertFalse(b.set_model("-evil", "p")["ok"])
+
+    def test_set_omarchy_default_guards(self):
+        self.assertFalse(b.set_omarchy_default_agent("grok")["ok"])
+        with mock.patch.object(b.shutil, "which", return_value=None):
+            self.assertFalse(b.set_omarchy_default_agent("claude")["ok"])
+        seen = {}
+
+        def fake_run(cmd, **_kw):
+            seen["cmd"] = list(cmd)
+            self.set_omarchy_agent("claude")
+            return OK
+
+        with mock.patch.object(b.shutil, "which", side_effect=lambda n: "/usr/bin/" + n), \
+             mock.patch.object(b, "run_bounded_process", side_effect=fake_run):
+            res = b.set_omarchy_default_agent("claude")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(seen["cmd"], ["omarchy-default-agent", "--select", "claude"])
+        self.assertEqual(res["resolved_engine"], "claude")
+
+
+class TestAskAndSandbox(Base):
+    def test_missing_profile_runs_hermes_without_p(self):
+        res, calls = self.ask_fake([OK])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(calls[0]["cmd"][0], "hermes")
+        self.assertNotIn("-p", calls[0]["cmd"])
+        self.assertNotIn("botty", calls[0]["cmd"])
+
+    def test_botty_profile_present_passes_p_botty(self):
+        self.install_botty_profile()
+        res, calls = self.ask_fake([OK])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(calls[0]["cmd"][0:4], ["hermes", "-p", "botty", "chat"])
+
+    def test_profile_startup_failure_replays_on_default_profile(self):
+        self.install_botty_profile()
+        dead = {"ok": False, "returncode": 2, "stdout": "",
+                "stderr": "Error: profile 'botty' does not exist",
+                "timed_out": False, "output_truncated": False, "error": None, "spawned": True}
+        res, calls = self.ask_fake([dead, OK])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("-p", calls[0]["cmd"])
+        self.assertNotIn("-p", calls[1]["cmd"])
+
+    def test_output_or_timeout_never_replays(self):
+        self.install_botty_profile()
+        partial = dict(OK, ok=False, returncode=-9, stdout="partial", stderr="")
+        res, calls = self.ask_fake([partial])
+        self.assertEqual(len(calls), 1)
+        timed = dict(OK, ok=False, timed_out=True, returncode=-9, stdout="")
+        res, calls = self.ask_fake([timed])
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(res["ok"])
+
+    def _mint_card(self):
+        """Run a sandboxed hermes ask whose reply carries the real per-turn token."""
+        state = {}
+
+        def respond(cmd, kw, entry):
+            prompt = entry.get("prompt", "")
+            m = re.search(r"SANDBOX PERMISSION REQUIRED \[([0-9a-f]+)\]", prompt)
+            state["token"] = m.group(1) if m else ""
+            state["prompt"] = prompt
+            text = ("🔒 SANDBOX PERMISSION REQUIRED [" + state["token"] + "]: create /tmp/x\n\n"
+                    "Proposed Actions:\n"
+                    "- Files to create/modify: /tmp/x\n"
+                    "- Commands to run: touch /tmp/x")
+            return dict(OK, stdout=text)
+
+        res, calls = self.ask_fake([respond])
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["is_permission_required"], res)
+        hist = b.get_history()["history"]["messages"]
+        card = [m for m in hist if m["role"] == "assistant"][-1]
+        return card, state
+
+    def test_sandboxed_ask_mints_token_bound_card(self):
+        card, state = self._mint_card()
+        self.assertTrue(state["token"])
+        self.assertTrue(card["sandbox_request"])
+        self.assertEqual(card["sandbox_token"], state["token"])
+        self.assertTrue(card["sandbox_scope"])
+        self.assertIsInstance(card["sandbox_minted_at"], int)
+        self.assertNotIn("raw_output", card)
+
+    def test_approve_runs_once_with_yolo_and_scope(self):
+        card, _ = self._mint_card()
+        seen = []
+
+        def fake_run(cmd, **kw):
+            prompt = ""
+            if "--query-file" in cmd:
+                qf = Path(cmd[cmd.index("--query-file") + 1])
+                if qf.exists():
+                    prompt = qf.read_text(encoding="utf-8")
+            seen.append({"cmd": list(cmd), "prompt": prompt})
+            return OK
+
+        with mock.patch.object(b, "run_bounded_process", side_effect=fake_run), \
+             mock.patch.object(b, "send_system_notification", return_value=None), \
+             mock.patch.object(b, "hermes_session_exists", return_value=False):
+            res = b.ask("I approve this action.", bypass_sandbox=True, approve_id=card["id"])
+        self.assertTrue(res["ok"], res)
+        self.assertIn("--yolo", seen[0]["cmd"])
+        self.assertIn("--continue", seen[0]["cmd"])
+        self.assertIn("APPROVED EXECUTION SCOPE", seen[0]["prompt"])
+        self.assertIn("touch /tmp/x", seen[0]["prompt"])
+        self.assertNotIn("[MODE: SANDBOXED", seen[0]["prompt"])
+        hist = b.get_history()["history"]["messages"]
+        approved = [m for m in hist if m.get("id") == card["id"]][0]
+        self.assertTrue(approved.get("sandbox_approved_at"))
+
+        # second approval of the same card is refused (and never executes)
+        with mock.patch.object(b, "run_bounded_process") as fake2, \
+             mock.patch.object(b, "send_system_notification", return_value=None):
+            res2 = b.ask("again", bypass_sandbox=True, approve_id=card["id"])
+        self.assertFalse(res2["ok"])
+        self.assertIn("refused", res2["error"].lower())
+        fake2.assert_not_called()
+
+    def test_deny_retires_card(self):
+        card, _ = self._mint_card()
+        with mock.patch.object(b, "run_bounded_process", return_value=OK), \
+             mock.patch.object(b, "send_system_notification", return_value=None):
+            res = b.ask("Do not execute these changes.", deny_id=card["id"])
+        self.assertTrue(res["ok"], res)
+        hist = b.get_history()["history"]["messages"]
+        denied = [m for m in hist if m.get("id") == card["id"]][0]
+        self.assertTrue(denied.get("sandbox_denied_at"))
+
+    def test_expired_or_attached_approval_is_refused(self):
+        card, _ = self._mint_card()
+        hist = json.loads(b.HISTORY_FILE.read_text(encoding="utf-8"))
+        for m in hist["messages"]:
+            if m.get("id") == card["id"]:
+                m["sandbox_minted_at"] -= 3600
+        b.HISTORY_FILE.write_text(json.dumps(hist), encoding="utf-8")
+        with mock.patch.object(b, "run_bounded_process") as fake:
+            res = b.ask("go", bypass_sandbox=True, approve_id=card["id"])
+        self.assertFalse(res["ok"])
+        self.assertIn("old", res["error"].lower())
+        fake.assert_not_called()
+
+    def test_sandboxed_non_hermes_is_refused(self):
+        self.set_omarchy_agent("claude")
+        res, calls = self.ask_fake([OK])
+        self.assertFalse(res["ok"])
+        self.assertIn("hermes", res["error"].lower())
+        self.assertEqual(calls, [])
+        hist = b.get_history()["history"]["messages"]
+        self.assertEqual(hist[-1]["role"], "assistant")
+
+    def test_approved_run_ignores_attachments(self):
+        card, _ = self._mint_card()
+        with mock.patch.object(b, "run_bounded_process") as fake:
+            res = b.ask("go", image_path="/tmp/x.png", bypass_sandbox=True, approve_id=card["id"])
+        self.assertFalse(res["ok"])
+        self.assertIn("proposal only", res["error"].lower())
+        fake.assert_not_called()
+
+
+class TestSituationAndMemories(Base):
+    def test_situation_context_has_no_selection_ledger_fields(self):
+        win = {"address": "0x1", "class": "foot", "title": "term", "pid": 1, "workspace": {"id": 1}, "mapped": True}
+        ws = {"id": 1}
+        with mock.patch.object(b, "hypr_ipc_query", side_effect=lambda cmd: {
+                "j/activewindow": win, "j/activeworkspace": ws, "j/clients": [win]}.get(cmd, {})), \
+             mock.patch("os.path.exists", return_value=False):
+            ctx = b.get_targeted_situation_context()
+        self.assertTrue(ctx["ok"])
+        self.assertNotIn("selection", ctx)
+        self.assertNotIn("selection_capture", ctx)
+        self.assertNotIn("capture_store", ctx)
+        self.assertEqual(ctx["active_app"], "foot")
+
+    def test_situation_ask_works_without_snapshot(self):
+        ctx = {"ok": True, "active_app": "foot", "active_title": "term",
+               "primary_cwd": "/tmp", "primary_git": {}, "visible_tools": [],
+               "active_workspace": 1}
+        seen = []
+
+        def fake_run(cmd, **kw):
+            qf = Path(cmd[cmd.index("--query-file") + 1])
+            seen.append(qf.read_text(encoding="utf-8"))
+            return OK
+
+        with mock.patch.object(b, "run_bounded_process", side_effect=fake_run), \
+             mock.patch.object(b, "send_system_notification", return_value=None), \
+             mock.patch.object(b, "hermes_session_exists", return_value=False), \
+             mock.patch.object(b, "get_targeted_situation_context", return_value=ctx):
+            res = b.ask("what is on screen", situation_context=True)
+        self.assertTrue(res["ok"], res)
+        self.assertIn("[SCREEN TOOLS & SITUATION CONTEXT]", seen[0])
+        self.assertIn("foot", seen[0])
+
+    def test_memories_use_active_profile_and_do_not_create_botty_profile(self):
+        self.write_memories("one\n§\ntwo\n", "fact\n")
+        res = b.get_memories()
+        self.assertEqual(res["count"], 3)
+        add = b.add_memory("new fact")
+        self.assertTrue(add["ok"], add)
+        self.assertFalse(self.botty_profile.exists())
+        self.assertIn("new fact", (self.hermes / "memories" / "MEMORY.md").read_text(encoding="utf-8"))
+        res = b.get_memories()
+        self.assertEqual(res["count"], 4)
+        dele = b.delete_memory("mem_2", is_user_fact=False)
+        self.assertTrue(dele["ok"], dele)
+        self.assertEqual(b.get_memories()["count"], 3)
+
+    def test_memories_follow_installed_botty_profile(self):
+        self.install_botty_profile()
+        self.write_memories("botty memory\n", base=self.botty_profile / "memories")
+        self.assertEqual(b.get_memories()["count"], 1)
+        self.assertEqual(b.count_memories(), 1)
+        self.assertTrue(b.add_memory("in profile")["ok"])
+        self.assertIn("in profile",
+                      (self.botty_profile / "memories" / "MEMORY.md").read_text(encoding="utf-8"))
+
+    def test_skills_listing_from_active_profile(self):
+        skills = self.hermes / "skills" / "my-skill"
+        skills.mkdir(parents=True)
+        (skills / "SKILL.md").write_text("# My Skill\ndescription: does things\n", encoding="utf-8")
+        self.assertEqual(b.count_skills(), 1)
+        res = b.get_skills()
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res["skills"][0]["name"], "my-skill")
+
+
+if __name__ == "__main__":
+    unittest.main()

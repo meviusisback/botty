@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -16,954 +15,511 @@ Panel {
   ipcTarget: "meviusisback.botty"
   manageIpc: false
 
-  // Bar slot sizing
   implicitWidth: root.barShowsText ? Math.max(dataButton.implicitWidth, Style.space(120)) : button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  // Panel text sits on Botty's own surface, so it keeps the theme foreground and
-  // does not follow the bar's surface.
   readonly property color foreground: Commons.Color.foreground
-  // The bar slot draws with the bar's own ink: every stock widget paints with
-  // Bar.barForeground, the bar's contrast-aware colour (WidgetButton.qml:12 is
-  // `bar.barForeground`). Reading bar.foreground here painted the glyph in the
-  // theme text colour, which is light-on-light on a light bar and disappears.
   readonly property color barForeground: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.6)
   readonly property color muted: alpha(foreground, 0.45)
   readonly property color accent: Commons.Color.accent
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color warning: Commons.Color.warning
-  // What the slot is drawn on, as far as the facade can tell. Two cases hide
-  // here and they are not one: a CLEAR bar is detectable (bar.transparent, set
-  // by the shell for background "none", or a fill configured below full alpha)
-  // and leaves no nameable surface, so the mark keeps the ink; a GLASSY bar is
-  // not detectable at all — Ui/PluginBarApi.qml:24 exposes no glass flag and
-  // still reports the theme's opaque background — so it is taken at face value
-  // and the tint is computed against a colour the bar never paints. That is the
-  // residue, not a solved case.
-  readonly property color barSurface:
-    bar && !bar.transparent && bar.background.a >= 0.99 ? bar.background : "transparent"
-  // Shown mark: the accent's hue, walked toward the bar ink until it holds its
-  // floor on the surface it lands on. The accent alone is chosen against the
-  // theme background, so on a pale bar it can vanish (rose-pine 3.14:1,
-  // catppuccin-latte 4.34:1). Copied from ente-auth 062144b: ActiveMark.js plus
-  // the BarWidget.qml:37-38 surface above. Where that surface is unsampleable,
-  // derive() answers with the ink and the glyph shape carries the state.
+  readonly property color barSurface: bar && !bar.transparent && bar.background.a >= 0.99 ? bar.background : "transparent"
   readonly property color activeInk: ActiveMark.derive(accent, barForeground, barSurface)
-  readonly property color track: Style.selectedFillFor(foreground, Commons.Color.accent)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
-  // Plugin settings
-  readonly property int refreshIntervalSec: Math.min(30, Math.max(1, Number(root.setting("refreshIntervalSec", 2)) || 2))
   readonly property string barDisplay: String(root.setting("barDisplay", "Icon"))
   readonly property bool showStatusInBar: (function (v) {
-    // shell.json is untyped: the string "false" is truthy, so Boolean() left every
-    // bar indicator on after a hand edit.
     if (typeof v === "string")
       return ["false", "0", "no", "off"].indexOf(v.trim().toLowerCase()) === -1
     return Boolean(v)
   })(root.setting("showStatusInBar", true))
   readonly property bool barShowsText: barDisplay.toLowerCase() === "status" || barDisplay.toLowerCase() === "compact"
+  readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "")
+  readonly property string bottyDataDir: (Quickshell.env("HOME") || "") + "/.local/share/botty"
 
-  // Live state
+  // Live state (snapshot is authoritative; FileViews keep it fresh)
   property var rawStatus: ({
-    ok: true,
-    state: "idle",
-    headline: "Ready",
-    last_query: "",
-    last_answer: "",
-    active_engine: "hermes",
-    active_model: "ox-alpha-free",
-    active_provider: "opencode-go",
-    // Default matches the backend; present from the first frame so an ask that
-    // starts before the first status poll still gets the correct watchdog budget.
-    request_timeout_seconds: 600,
-    session_turns: 0,
-    memory_count: 0,
-    skills_count: 0,
-    has_active_work: false
+    ok: true, state: "idle", headline: "Ready", last_query: "", last_error: "",
+    active_engine: "omarchy-default", resolved_engine: "hermes",
+    active_model: "ox-alpha-free", active_provider: "opencode-go",
+    request_timeout_seconds: 600, memory_count: 0, skills_count: 0,
+    sandbox_mode: true, hermes_enforcement: "enforced",
+    omarchy_default_agent: "hermes", hermes_profile: "default", has_active_work: false
   })
-
   property var historyData: ({ session_id: "botty-widget", messages: [] })
+  property int historyRev: 0
+  property var enginesData: []
+  property var modelProviders: []
+  property var memoriesData: []
+  property var skillsData: []
+  property var notificationConfig: ({ enabled: true, on_complete: true, on_blocked: true, on_error: true })
+  property bool sandboxMode: true
+  property string currentView: "chat"
+  property int chatWindow: 40
 
-  // HANCORE 1.0.10 resource gates. Every child process is now guarded: a hard
-  // runtime budget (watchdog) and a hard collectable-output budget. StdioCollector
-  // buffers its whole output when waitForEnd is true, so collectors stream
-  // incrementally and the owning process is killed the moment it crosses the cap.
-  // The backend still owns the full conversation; the UI only retains a window.
-  // Base gate for every child process. Only the ask wrapper gets a longer,
-  // backend-derived deadline: it must outlive the backend's own request timeout so
-  // the backend can kill the engine process group (and report a real timeout)
-  // before this UI watchdog ever SIGKILLs the wrapper. Other helpers keep 300 s.
-  property int procTimeoutMs: 300000
-  property int maxCollectorChars: 4000000
-  property int maxHistoryMessages: 1000
-  property var procWatch: []
+  // Composer state
+  property string promptText: ""
+  property string attachedFilePath: ""
+  property string attachedFileName: ""
+  property string attachedFileSize: ""
+  property bool attachedFileIsImage: false
+  property bool screenContextEnabled: false
+  property bool situationContextEnabled: false
+  property var situationData: null
+  property var lastCaptureInfo: null
 
-  function procTimeoutMsFor(proc) {
-    // Only ask owns an engine child, so only its wrapper needs the longer budget.
-    // Helpers (compact has a fixed 90 s budget, the file picker stays open by
-    // design) must keep the old 300 s gate regardless of request_timeout_seconds.
-    if (proc !== askProc) return root.procTimeoutMs
-    var backend = Number(root.rawStatus && root.rawStatus.request_timeout_seconds)
-    if (backend > 0) return Math.max(root.procTimeoutMs, backend * 1000 + 60000)
-    return root.procTimeoutMs
-  }
+  property bool snapshotBusy: false
+  property bool snapshotDirty: false
+  property string askPendingPayload: ""
+  property string toastText: ""
+  property real pulseOpacity: 1.0
 
-  function procWatchStart(proc) {
-    if (!proc) return
-    for (var i = 0; i < root.procWatch.length; i++) {
-      if (root.procWatch[i].proc === proc) return
+  readonly property bool isProcessing: (rawStatus && rawStatus.state === "working") || askProc.running
+
+  readonly property var engineOptions: (function () {
+    var out = []
+    var list = root.enginesData || []
+    for (var i = 0; i < list.length; i++) {
+      out.push({ value: String(list[i].id), label: String(list[i].name || list[i].id) })
     }
-    // Store the start, not a frozen deadline: a late status poll (or a config
-    // edit) can change request_timeout_seconds while this process is still alive.
-    root.procWatch.push({proc: proc, startedAt: Date.now()})
-  }
+    return out
+  })()
 
-  function procWatchStop(proc) {
-    root.procWatch = root.procWatch.filter(function(e) { return e.proc !== proc })
-  }
-
-  function procOutputOverflow(proc) {
-    if (!proc || !proc.running) return
-    // SIGTERM then SIGKILL: a child flooding stdout must not pin the shell.
-    proc.running = false
-    proc.signal(9)
-  }
-
-  function clampHistory(data) {
-    if (data && Array.isArray(data.messages) && data.messages.length > root.maxHistoryMessages) {
-      var copy = Object.assign({}, data)
-      copy.messages = data.messages.slice(-root.maxHistoryMessages)
-      copy.truncated = true
-      return copy
-    }
-    return data
-  }
-
-  Timer {
-    id: procWatchdog
-    interval: 1000
-    repeat: true
-    running: true
-    onTriggered: {
-      var now = Date.now()
-      var keep = []
-      for (var i = 0; i < root.procWatch.length; i++) {
-        var entry = root.procWatch[i]
-        if (!entry.proc || !entry.proc.running) continue
-        if (now - entry.startedAt >= root.procTimeoutMsFor(entry.proc)) {
-          entry.proc.running = false
-          entry.proc.signal(9)
-        } else {
-          keep.push(entry)
-        }
+  readonly property var modelOptions: (function () {
+    var out = []
+    var provs = root.modelProviders || []
+    for (var i = 0; i < provs.length; i++) {
+      var p = provs[i]
+      var ms = (p && p.models) || []
+      for (var j = 0; j < ms.length; j++) {
+        out.push({
+          value: String(p.id) + "|" + String(ms[j].id),
+          label: String(p.name || p.id) + " · " + String(ms[j].name || ms[j].id)
+        })
       }
-      root.procWatch = keep
+    }
+    return out
+  })()
+
+  function alpha(c, a) { return Qt.rgba(c.r, c.g, c.b, a) }
+
+  function engineSummary() {
+    var st = root.rawStatus || {}
+    var e = String(st.resolved_engine || st.active_engine || "hermes")
+    var m = String(st.active_model || "")
+    var p = String(st.active_provider || "")
+    var model = m ? (m + (p ? " (" + p + ")" : "")) : "agent default model"
+    return e + " · " + model
+  }
+
+  function showToast(msg) {
+    root.toastText = String(msg || "")
+    if (root.toastText.length > 0) toastTimer.restart()
+  }
+
+  function newStdinToken() {
+    return "EOF-" + Math.random().toString(36).slice(2, 10) + "-" + Date.now().toString(36)
+  }
+
+  // Generic one-shot backend process (no per-command Process boilerplate).
+  function runBackend(args, onDone, stdinText) {
+    var cmd = ["python3", "-m", "botty_backend"].concat(args)
+    var proc = runnerComp.createObject(root, {
+      command: cmd,
+      stdinPayload: stdinText || "",
+      stdinEnabled: (stdinText || "").length > 0,
+      doneCb: onDone || null
+    })
+    if (!proc) { if (onDone) onDone(""); return null }
+    proc.running = true
+    return proc
+  }
+
+  function applySnapshot(data) {
+    if (!data || !data.ok) return
+    if (data.status) {
+      root.rawStatus = Object.assign({}, root.rawStatus, data.status)
+      if (data.status.sandbox_mode !== undefined) root.sandboxMode = data.status.sandbox_mode === true
+      if (data.status.notifications) root.notificationConfig = Object.assign({}, root.notificationConfig, data.status.notifications)
+    }
+    if (data.config && data.config.notifications)
+      root.notificationConfig = Object.assign({}, root.notificationConfig, data.config.notifications)
+    if (Array.isArray(data.engines)) root.enginesData = data.engines
+    if (data.models && Array.isArray(data.models.providers)) root.modelProviders = data.models.providers
+    if (Array.isArray(data.memories)) root.memoriesData = data.memories
+    if (Array.isArray(data.skills)) root.skillsData = data.skills
+    if (data.history && Array.isArray(data.history.messages)) {
+      root.historyData = data.history
+      root.historyRev = data.history.rev || 0
+      Qt.callLater(root.scrollChatToEnd)
     }
   }
 
-  // Id of the last assistant message that is a REAL sandbox proposal (a flag
-  // written by the backend). Rows without the flag render no card at all, so
-  // this is empty exactly when there is nothing to approve.
-  // Prompt waiting to be written to the backend's stdin once the process starts.
-  property string pendingStdinPayload: ""
-  property string pendingCopyPayload: ""
-  property string pendingMemPayload: ""
-  property string queuedCopyText: ""
-  property var queuedMem: null
-  // `Process.running` only reports true on a later event-loop turn, so it cannot
-  // guard the turn in which the command is handed over.
-  property bool copyBusy: false
-  property bool memBusy: false
+  function refresh() {
+    if (root.snapshotBusy) { root.snapshotDirty = true; return }
+    root.snapshotBusy = true
+    root.snapshotDirty = false
+    root.runBackend(["snapshot"], function (out) {
+      root.snapshotBusy = false
+      var data = null
+      try { data = JSON.parse(out || "{}") } catch (e) {}
+      if (data && data.ok) root.applySnapshot(data)
+      if (root.snapshotDirty) root.refresh()
+    })
+  }
 
-  // One rule for the in-message card, the pinned banner and the bar badge. The
-  // age limit is the backend's CARD_MAX_AGE_SECONDS (30 min); keeping it in a single
-  // helper is what stops the three surfaces from disagreeing again.
+  // ── Chat helpers ──────────────────────────────────────────────────────────
+  function chatTotalMessages() {
+    return (root.historyData && root.historyData.messages) ? root.historyData.messages.length : 0
+  }
+  function hiddenMessageCount() {
+    return Math.max(0, root.chatTotalMessages() - root.chatWindow)
+  }
+  function chatVisibleMessages() {
+    var msgs = (root.historyData && root.historyData.messages) ? root.historyData.messages : []
+    if (root.chatWindow >= msgs.length) return msgs
+    return msgs.slice(msgs.length - root.chatWindow)
+  }
+  function chatMaxY() {
+    if (!chatFlick) return 0
+    return Math.max(0, chatFlick.contentHeight - chatFlick.height)
+  }
+  function scrollChat(delta) {
+    if (!chatFlick) return
+    var maxY = root.chatMaxY()
+    chatFlick.contentY = Math.max(0, Math.min(maxY, chatFlick.contentY + delta * Style.space(70)))
+  }
+  function scrollChatToEnd() {
+    if (!chatFlick) return
+    chatFlick.contentY = root.chatMaxY()
+    Qt.callLater(function () { if (chatFlick) chatFlick.contentY = root.chatMaxY() })
+  }
+  function focusPrompt() {
+    if (root.opened && root.currentView === "chat" && promptInput) promptInput.forceActiveFocus()
+  }
+  function setPromptText(t) {
+    root.promptText = String(t || "")
+    if (promptInput) promptInput.text = root.promptText
+  }
+  function releasePromptFocus() {
+    if (promptInput) promptInput.focus = false
+    if (root.opened && keyCatcher) keyCatcher.forceActiveFocus()
+  }
+
   function cardIsApprovable(m) {
-    // Date.now() at evaluation, never a cached property: nowTick is only a repaint
-    // trigger, and while the predicate read it the clock froze whenever no card was
-    // pending - so every card minted later was judged "from the future" and could
-    // never be approved (and the timer that would unfreeze it was gated by this very
-    // predicate).
     var now = Date.now() / 1000
     if (!m) return false
-    // With no id there is nothing the backend could resolve: never offer it.
     if (!m.id) return false
     if (m.sandbox_approved_at || m.sandbox_denied_at || !m.sandbox_token) return false
-    // No stored scope means the card cannot print what would run: never approve it.
     if (!m.sandbox_scope) return false
-    // The resolver refuses a card it cannot date, so the UI must not offer one.
     if (typeof m.sandbox_minted_at !== "number" || m.sandbox_minted_at <= 0) return false
     if (m.sandbox_minted_at > now + 60) return false
     if (now - m.sandbox_minted_at > 1800) return false
     return true
   }
-
-  // Repaints the "older than 30 minutes" sentence. It is NOT what decides
-  // approvability any more, so a missed tick can no longer hide a card.
-  property double nowTick: Date.now()
-  Timer {
-    interval: 30000
-    repeat: true
-    running: true
-    onTriggered: root.nowTick = Date.now()
-  }
-
-  readonly property string pendingPermissionId: {
+  readonly property string pendingPermissionId: (function () {
     var msgs = (root.historyData && root.historyData.messages) || []
-    if (msgs.length === 0) return ""
-    // The newest ACTIONABLE proposal, not simply the last message: a refusal row
-    // or any other answer landing after the card must not hide the banner.
     for (var i = msgs.length - 1; i >= 0; i--) {
       var m = msgs[i]
       if (!m || m.role !== "assistant" || m.sandbox_request !== true) continue
-      if (!root.cardIsApprovable(m)) continue   // used, denied, legacy or expired
-      return String(m.id || "")
+      if (root.cardIsApprovable(m)) return String(m.id || "")
     }
     return ""
-  }
-  readonly property var pendingPermissionCard: {
+  })()
+  readonly property var pendingPermissionCard: (function () {
     var id = root.pendingPermissionId
     if (id === "") return null
     var msgs = (root.historyData && root.historyData.messages) || []
-    for (var i = 0; i < msgs.length; i++) {
+    for (var i = 0; i < msgs.length; i++)
       if (msgs[i] && String(msgs[i].id || "") === id) return msgs[i]
-    }
     return null
-  }
-
-  property int lastMessageCount: 0
-  property int lastReadMessageCount: 0
-  property int unreadCount: 0
-
-  property var modelsCatalog: ({ providers: [] })
-  property var enginesData: ({ engines: [] })
-  property string selectedProviderId: "opencode-go"
-
-  property var memoriesData: []
-  property var skillsData: []
-  // Staged learning proposals (model-derived memories/skills from compaction)
-  // awaiting explicit per-entry user review (security: never auto-persist
-  // model output as instructions).
-  property var proposalsData: []
-  property int pendingProposals: 0
-  property int approvedProposals: 0
-  // Hermes engine approval-gate state ("enforced" | "weakened: ..." | "off").
-  property string hermesEnforcement: "enforced"
-  property var vaultSecurity: ({ encryption_enabled: true, cipher: "AES-256-CBC (PBKDF2)" })
-
-  property string currentView: "chat" // "chat" | "memories" | "settings" | "logs"
-  property string promptText: ""
-  // The Memories input lives behind a Loader (a hidden view must hold no native
-  // text input), so its text is mirrored here: destroying the field on a view
-  // switch must not throw away a half-typed fact.
-  property string pendingMemoryText: ""
-  
-  // Generic File Attachment State
-  property string attachedFilePath: ""
-  property string attachedFileName: ""
-  property string attachedFileSize: ""
-  property string attachedFileIcon: "󰈔"
-  property bool attachedFileIsImage: false
-
-  // Situation Context & Visual Screenshot state
-  property bool situationContextEnabled: false
-  property var situationData: null
-  // The selection capture staged at include time: { capture_id, text }. The id
-  // binds the submit to the text the user reviewed — the submit path carries
-  // BOTH to the backend, which refuses when they do not match (no re-read of
-  // the desktop selection at Send; HANCORE #16527).
-  property var selectionCapture: null
-  // The include request that produced selectionCapture. A reply may only be
-  // adopted when it echoes this id, and Send may only use a capture whose id is
-  // the one recorded here (HANCORE round 2: a late/failed include must never
-  // hand the next Send an earlier capture).
-  property int captureRequestSeq: 0
-  property string pendingCaptureRequestId: ""
-  property string pendingIpcRequestId: ""
-  property string stagedCaptureRequestId: ""
-  // Query staged by an IPC captureAndAsk verb: it is sent by the situation
-  // collector once the include-time capture has come back (so the submit carries
-  // a real capture id, never a chip without one).
-  property string pendingIpcQuery: ""
-  property bool screenContextEnabled: false
-  property var lastCaptureInfo: null
-
-  // Sandbox Mode state
-  property bool sandboxMode: true
-
-  // Desktop Notifications preferences
-  property var notificationConfig: ({ enabled: true, on_complete: true, on_blocked: true, on_error: true })
-
-  // Logs & Hermes Deep Traces state
-  property var logsData: ({ logs: "", log_count: 0, last_assistant_raw: "", last_assistant_model: "", last_assistant_engine: "", hermes_trace: null, hermes_agent_log: "", hermes_errors_log: "" })
-  property var selectedMsgLog: null
-
-  // Auto-scroll pinning state
-  property bool autoScrollPinned: true
-  // Monotonic history revision: poll responses older than the newest seen
-  // state are ignored so a late pre-compaction response can't resurrect
-  // pruned content in the view (M2/L3). FileView (live file state) always wins.
-  property int historyRev: 0
-
-  // Compact history window: only the recent slice renders. Paging grows
-  // the window; show-all renders everything until collapsed again.
-  property int chatVisibleCount: 10
-  property bool chatShowAll: false
-
-  function chatTotalMessages() {
-    return (root.historyData && root.historyData.messages) ? root.historyData.messages.length : 0
-  }
-
-  function chatHiddenCount() {
-    if (root.chatShowAll) return 0
-    return Math.max(0, root.chatTotalMessages() - root.chatVisibleCount)
-  }
-
-  function chatVisibleMessages() {
-    var msgs = (root.historyData && root.historyData.messages) ? root.historyData.messages : []
-    if (root.chatShowAll || root.chatVisibleCount >= msgs.length) return msgs
-    return msgs.slice(msgs.length - root.chatVisibleCount)
-  }
-
-  function chatHoldPosition(changeFn) {
-    if (!chatFlick) { changeFn(); return }
-    var oldH = chatFlick.contentHeight
-    var oldY = chatFlick.contentY
-    root.autoScrollPinned = false
-    changeFn()
-    Qt.callLater(function() {
-      if (chatFlick) {
-        chatFlick.contentY = Math.max(0, oldY + (chatFlick.contentHeight - oldH))
-      }
-    })
-  }
-
-  function chatShowMore() {
-    root.chatShowAll = false
-    var total = root.chatTotalMessages()
-    var next = Math.min(total, root.chatVisibleCount + 20)
-    if (next <= root.chatVisibleCount) return
-    root.chatHoldPosition(function() { root.chatVisibleCount = next })
-  }
-
-  function chatShowAllFn() {
-    var total = root.chatTotalMessages()
-    root.chatHoldPosition(function() {
-      root.chatShowAll = true
-      root.chatVisibleCount = total
-    })
-  }
-
-  function chatCollapseRecent() {
-    root.chatShowAll = false
-    root.chatVisibleCount = 10
-    root.scrollChatToEnd()
-  }
-
-  // Voice dictation state
-  property bool isRecordingVoice: false
-  property bool isTranscribingVoice: false
-
-  property bool isProcessing: (rawStatus && rawStatus.state === "working") || askProc.running
-
-  function alpha(c, a) { return Qt.rgba(c.r, c.g, c.b, a) }
-
-  function scriptPath() {
-    return Qt.resolvedUrl("botty_backend.py").toString().replace(/^file:\/\//, "")
-  }
-
-  function chatMaxY() {
-    if (!chatFlick) return 0
-    return Math.max(0, chatFlick.contentHeight - chatFlick.height)
-  }
-
-  function scrollChat(delta) {
-    if (!chatFlick) return
-    var step = Style.space(70)
-    var maxY = root.chatMaxY()
-    var targetY = Math.max(0, Math.min(maxY, chatFlick.contentY + delta * step))
-    chatFlick.contentY = targetY
-    chatFlick.returnToBounds()
-    root.autoScrollPinned = (targetY >= maxY - Style.space(10))
-  }
-
-  // Exact scroll to the bottom. chatCol measures for real (no ListView
-  // height estimates), so bottom is exact math. One immediate set + one
-  // deferred set one frame later for a layout that just finished.
-  function scrollChatToEnd() {
-    if (!chatFlick) return
-    root.autoScrollPinned = true
-    chatFlick.contentY = root.chatMaxY()
-    chatFlick.returnToBounds()
-    Qt.callLater(function() {
-      if (chatFlick && root.autoScrollPinned) {
-        chatFlick.contentY = root.chatMaxY()
-      }
-    })
-  }
-
-  function fetchStatus() {
-    if (!statusProc.running) {
-      statusProc.running = true
-    }
-  }
-
-  function fetchHistory() {
-    if (!historyProc.running) {
-      historyProc.running = true
-    }
-  }
-
-  function fetchModels(engine) {
-    var eng = engine || root.rawStatus.active_engine || "hermes"
-    modelsProc.command = ["python3", root.scriptPath(), "models", "--engine", eng]
-    if (!modelsProc.running) {
-      modelsProc.running = true
-    }
-    if (!enginesProc.running) {
-      enginesProc.running = true
-    }
-  }
-
-  function fetchMemories() {
-    if (!memoriesProc.running) {
-      memoriesProc.running = true
-    }
-    if (!vaultProc.running) {
-      vaultProc.running = true
-    }
-    fetchProposals()
-  }
-
-  function fetchProposals() {
-    if (proposalsProc.running) return
-    proposalsProc.command = ["python3", root.scriptPath(), "proposals"]
-    proposalsProc.running = true
-  }
-
-  function reviewProposal(propId, approve) {
-    var cmd = ["python3", root.scriptPath(), approve ? "proposal-apply" : "proposal-reject"]
-    cmd.push("--")
-    cmd.push(String(propId))
-    reviewPropProc.command = cmd
-    reviewPropProc.running = true
-  }
-
-  function fetchSkills() {
-    if (!skillsProc.running) {
-      skillsProc.running = true
-    }
-  }
-
-  function fetchLogs() {
-    logsProc.command = ["python3", root.scriptPath(), "logs"]
-    logsProc.running = false
-    logsProc.running = true
-  }
-
-  function clearLogsNow() {
-    clearLogsProc.command = ["python3", root.scriptPath(), "clear-logs"]
-    clearLogsProc.running = false
-    clearLogsProc.running = true
-  }
-
-  function showSpecificLog(msgData) {
-    root.selectedMsgLog = msgData
-    root.currentView = "logs"
-    root.fetchLogs()
-  }
-
-  function newCaptureRequestId() {
-    root.captureRequestSeq += 1
-    return "capture-" + Date.now().toString(36) + "-" + String(root.captureRequestSeq)
-  }
-
-  function captureReplyMatches(data) {
-    // No pending request or a mismatched id: this reply belongs to an earlier
-    // include (or none) and must be discarded, never adopted.
-    if (!data || !root.pendingCaptureRequestId) return false
-    return String(data.request_id || "") === String(root.pendingCaptureRequestId)
-  }
-
-  function cancelPendingCaptureRequest() {
-    // Cancelling an include invalidates BOTH its reply and any query an IPC
-    // captureAndAsk staged for it.
-    root.pendingCaptureRequestId = ""
-    root.pendingIpcRequestId = ""
-    root.pendingIpcQuery = ""
-    root.stagedCaptureRequestId = ""
-    root.selectionCapture = null
-  }
-
-  function endCaptureConsent() {
-    // Closing or dismissing the panel ends the consent the Include granted.
-    // The pending request id is cleared here too, so a reply that arrives after
-    // the close no longer matches anything and is discarded by
-    // captureReplyMatches even if the panel is reopened before it lands. The
-    // staged capture, the Include chip and the chip's payload are cleared with
-    // it: nothing is left for a Send, and a reopened panel needs a fresh
-    // Include before it can send Desktop Context (HANCORE round 3, class 1).
-    var rid = String(root.pendingCaptureRequestId || root.stagedCaptureRequestId
-                     || root.pendingIpcRequestId || "")
-    // Stop an include still running: its file must not be minted after the
-    // discard below. Any file it already wrote is revoked and removed.
-    if (situationProc.running) situationProc.running = false
-    root.cancelPendingCaptureRequest()
-    root.situationContextEnabled = false
-    root.situationData = null
-    if (rid.length > 0) {
-      // The request identity is invalidated on the backend too: the stored
-      // capture for this include is revoked and deleted, so the file is gone
-      // or unusable even if the reply lands after this close.
-      discardCaptureProc.command = ["python3", root.scriptPath(), "discard-capture",
-                                    "--request-id", rid]
-      discardCaptureProc.running = false
-      discardCaptureProc.running = true
-    }
-  }
-
-  function fetchSituationContext(isIpc) {
-    // Every include is a NEW request: whatever an earlier action staged is no
-    // longer sendable. Until THIS reply arrives there is no capture for Send.
-    root.selectionCapture = null
-    root.stagedCaptureRequestId = ""
-    if (isIpc !== true) {
-      // A manual include also cancels an IPC query whose capture never came
-      // back; it must not ride this include's reply.
-      root.pendingIpcQuery = ""
-      root.pendingIpcRequestId = ""
-    }
-    root.situationContextEnabled = true
-    root.screenContextEnabled = false
-    var rid = root.newCaptureRequestId()
-    root.pendingCaptureRequestId = rid
-    if (isIpc === true) root.pendingIpcRequestId = rid
-    situationProc.command = ["python3", root.scriptPath(), "situation-context", "--request-id", rid]
-    situationProc.running = false
-    situationProc.running = true
-  }
-
-  function attachFileNow(filepath) {
-    if (!filepath) return
-    inspectProc.command = ["python3", root.scriptPath(), "inspect-file", "--", filepath]
-    inspectProc.running = true
-  }
-
-  function toggleSandboxMode() {
-    var newVal = !root.sandboxMode
-    root.sandboxMode = newVal
-    setSandboxProc.command = ["python3", root.scriptPath(), "set-sandbox", newVal ? "true" : "false"]
-    setSandboxProc.running = false
-    setSandboxProc.running = true
-  }
-
-  // Id of the last assistant message that is a REAL sandbox proposal. The banner
-  // also renders for legacy rows detected heuristically (no sandbox_request flag);
-  // those have no approvable id and the backend refuses a bypass without one, so
-  // they surface as "re-run the task" instead of executing something unvetted.
-  function lastPendingPermissionId() { return root.pendingPermissionId }
+  })()
 
   function approveSandboxBypass(messageId) {
-    if (!messageId) {
-      root.rawStatus.last_error = "This permission card has no approval id, so it cannot be approved. Re-run the task for a fresh card."
-      root.showToast(root.rawStatus.last_error, true)
-      return
-    }
-    root.keepDraftOnSend = true
-    // The approval is bound to the card the user clicked: the id travels with the
-    // request and the backend resolves THAT message (a forward/backward scan for
-    // "the newest proposal" let an injected card become the executed payload).
-    // Mode-aware, like the card's own title, body and Deny buttons: with Sandbox
-    // Mode off the message must not tell the model to bypass a boundary that is
-    // not there.
-    var card = null
-    var msgs = (root.historyData && root.historyData.messages) || []
-    for (var i = 0; i < msgs.length; i++) {
-      if (msgs[i] && String(msgs[i].id || "") === String(messageId)) { card = msgs[i]; break }
-    }
-    root.sendQuery((card && card.sandbox_mode === true)
+    if (!messageId) { root.showToast("This card has no approval id. Re-run the task for a fresh card."); return }
+    var card = root.pendingPermissionCard
+    root.sendQuery(card && card.sandbox_mode === true
                      ? "I approve this action. Please bypass the sandbox and execute the proposed changes."
                      : "I approve this action. Please carry out exactly the proposed changes.",
-                   "", false, false, true, messageId)
+                   { bypassSandbox: true, approveId: String(messageId) })
+  }
+  function denySandboxRequest(messageId) {
+    if (!messageId) return
+    var card = root.pendingPermissionCard
+    root.sendQuery(card && card.sandbox_mode === true
+                     ? "Do not execute these changes. Keep the environment sandboxed."
+                     : "Do not execute these changes.",
+                   { denyId: String(messageId) })
   }
 
-  function setNotificationPref(key, value) {
-    var current = root.notificationConfig || { enabled: true, on_complete: true, on_blocked: true, on_error: true }
-    current[key] = value
-    root.notificationConfig = current
-    var cmd = ["python3", root.scriptPath(), "set-notifications"]
-    if (key === "enabled") cmd.push("--enabled", value ? "true" : "false")
-    if (key === "on_complete") cmd.push("--complete", value ? "true" : "false")
-    if (key === "on_blocked") cmd.push("--blocked", value ? "true" : "false")
-    if (key === "on_error") cmd.push("--error", value ? "true" : "false")
-    setNotifProc.command = cmd
-    setNotifProc.running = false
-    setNotifProc.running = true
-  }
-
-  function testSystemNotification(eventKey) {
-    testNotifProc.command = ["python3", root.scriptPath(), "test-notification", "--event", eventKey || "complete"]
-    testNotifProc.running = false
-    testNotifProc.running = true
-  }
-
-  // Approve/Deny send a fixed sentence, not the composer: setting this keeps the
-  // user's draft and staged attachment across the click.
-  property bool keepDraftOnSend: false
-
-  // The composer's capture state as the submit path sees it:
-  // - both flags set       -> send the capture the user reviewed (id + text)
-  // - include w/o capture  -> the composer shows a chip but no capture was
-  //                            staged: refuse, tell the user to re-include
-  // - capture w/o include  -> the capture is not part of this request
-  function resolveSubmittedSnapshot(useSituation) {
-    if (!useSituation) {
-      root.selectionCapture = null
-      return null
-    }
-    var cap = root.selectionCapture
-    if (!cap || !cap.capture_id || !String(cap.text || "").length) {
-      return null
-    }
-    // The capture must be the one an include reply actually staged for the
-    // current composer. A stale object (or one whose request id was never
-    // recorded) is not this Send's capture.
-    if (!String(cap.request_id || "").length
-        || String(cap.request_id) !== String(root.stagedCaptureRequestId || "")) {
-      return null
-    }
-    return JSON.stringify({ capture_id: String(cap.capture_id), text: String(cap.text) })
-  }
-
-  function sendQuery(text, filePath, useScreen, useSituation, bypassSandbox, approveId, denyId) {
-    // Consume the flag immediately: an early return below used to leave it latched,
-    // so the NEXT ordinary send silently dropped the staged attachment.
-    var keepDraft = root.keepDraftOnSend
-    root.keepDraftOnSend = false
-    if (askProc.running || root.rawStatus.state === "working") return
-
-    var q = text || promptInput.text || ""
-    // An approval runs only the proposal: the backend refuses an approved run that
-    // carries an attachment, so never attach one to it.
-    var fpath = filePath || (keepDraft ? "" : root.attachedFilePath) || ""
-    var scr = (useScreen !== undefined) ? useScreen : root.screenContextEnabled
-    var sit = (useSituation !== undefined) ? useSituation : root.situationContextEnabled
-
+  function sendQuery(text, opts) {
+    opts = opts || {}
+    if (askProc.running || (root.rawStatus && root.rawStatus.state === "working")) return
+    var approveId = opts.approveId ? String(opts.approveId) : ""
+    var denyId = opts.denyId ? String(opts.denyId) : ""
+    var bypass = opts.bypassSandbox === true
+    var q = (text !== undefined && text !== null) ? String(text) : String(root.promptText || "")
+    var keepDraft = !!approveId || !!denyId
+    var fpath = (approveId || denyId) ? "" : (opts.filePath !== undefined ? String(opts.filePath) : root.attachedFilePath)
+    var scr = (approveId || denyId) ? false : (opts.screen !== undefined ? !!opts.screen : root.screenContextEnabled)
+    var sit = (approveId || denyId) ? false : (opts.situation !== undefined ? !!opts.situation : root.situationContextEnabled)
     if (!q.trim() && !fpath && !scr && !sit) return
 
-    // HANCORE #16527: Send must carry the capture the user reviewed, never a
-    // fresh read. The composer with the chip on but no staged capture is a
-    // refusal, not a re-read: the user re-includes the text explicitly.
-    var snapshotPayload = root.resolveSubmittedSnapshot(sit)
-    if (sit && !snapshotPayload) {
-      // Durable refusal, same shape as a backend one: the toast alone was
-      // replaced by the next status poll, which read as a silent drop.
-      var refusal = "Desktop Context not sent: no highlighted text is staged. Select the text and click Include again, then send."
-      root.rawStatus.last_error = refusal
-      root.showToast(refusal, true)
-      refuseProc.command = ["python3", root.scriptPath(), "local-refusal", "--message", refusal]
-      refuseProc.running = false
-      refuseProc.running = true
-      root.rawStatus.state = "idle"
-      root.rawStatus.headline = "Ready"
-      return
+    var args = ["ask"]
+    if (fpath) { args.push(root.attachedFileIsImage ? "--image" : "--file"); args.push(fpath) }
+    if (scr) args.push("--screen")
+    if (sit) args.push("--situation")
+    if (bypass) {
+      args.push("--bypass-sandbox")
+      if (approveId) { args.push("--approve-id"); args.push(approveId) }
     }
-
-    // Flags first; the prompt is NOT an argument — it goes over stdin below, so
-    // it cannot be parsed as an option and cannot be read from /proc.
-    var cmd = ["python3", root.scriptPath(), "ask"]
-    if (fpath) {
-      if (root.attachedFileIsImage) {
-        cmd.push("--image")
-      } else {
-        cmd.push("--file")
-      }
-      cmd.push(fpath)
-    }
-    if (scr) {
-      cmd.push("--screen")
-    }
-    if (sit) {
-      cmd.push("--situation")
-    }
-    if (bypassSandbox) {
-      cmd.push("--bypass-sandbox")
-      if (approveId) {
-        cmd.push("--approve-id")
-        cmd.push(String(approveId))
-      }
-    }
-    if (denyId) {
-      // Retires the proposal in the backend, so a refused card cannot be approved
-      // afterwards by a later click.
-      cmd.push("--deny-id")
-      cmd.push(String(denyId))
-    }
-    // The prompt travels on stdin, never in argv: on a host without hidepid any
-    // local process can read another process's command line, and the README
-    // promises this. Quickshell cannot close a child's stdin, so the payload is
-    // followed by a nonce line the backend stops at.
-    var stdinToken = root.newStdinToken()
-    cmd.push("--query-stdin")
-    cmd.push("--stdin-end")
-    cmd.push(stdinToken)
-    // The reviewed selection snapshot rides the same stdin frame, behind its own
-    // mid token: argv carries only nonces, never the reviewed text.
-    var stdinPayload = q + "\n"
-    if (snapshotPayload) {
-      var snapToken = root.newStdinToken()
-      cmd.push("--stdin-snap")
-      cmd.push(snapToken)
-      stdinPayload += snapToken + "\n" + snapshotPayload + "\n"
-    }
-    stdinPayload += stdinToken + "\n"
-    root.pendingStdinPayload = stdinPayload
-
-    askProc.command = cmd
+    if (denyId) { args.push("--deny-id"); args.push(denyId) }
+    var tok = root.newStdinToken()
+    args.push("--query-stdin"); args.push("--stdin-end"); args.push(tok)
+    root.askPendingPayload = q + "\n" + tok + "\n"
+    askProc.command = ["python3", "-m", "botty_backend"].concat(args)
+    askProc.workingDirectory = root.pluginDir
     askProc.running = true
 
-    // Optimistically update status and clear input
-    root.rawStatus.state = "working"
-    root.rawStatus.headline = "Botty thinking…"
+    root.rawStatus = Object.assign({}, root.rawStatus, { state: "working", headline: "Thinking…", last_query: q, last_error: "" })
     if (!keepDraft) {
-      promptInput.text = ""
-      root.promptText = ""
+      root.setPromptText("")
       root.attachedFilePath = ""
       root.attachedFileName = ""
       root.attachedFileSize = ""
       root.attachedFileIsImage = false
       root.screenContextEnabled = false
       root.situationContextEnabled = false
-      root.lastCaptureInfo = null
       root.situationData = null
+      root.lastCaptureInfo = null
     }
-    // The staged capture is consumed by this send regardless of keepDraft (an
-    // approval never carries a capture, and a stale one must never ride a later
-    // request): the id was minted for THIS submission.
-    root.selectionCapture = null
-    root.stagedCaptureRequestId = ""
-    root.fetchHistory()
+    var h = root.historyData || { session_id: "botty-widget", messages: [] }
+    var msgs = (h.messages || []).slice()
+    if (!approveId)
+      msgs.push({ id: "local_" + Date.now(), role: "user", content: q, timestamp: Math.floor(Date.now() / 1000), attachments: [], sandbox_request: false })
+    root.historyData = Object.assign({}, h, { messages: msgs })
     root.scrollChatToEnd()
-    Qt.callLater(function() {
+    Qt.callLater(function () {
       root.scrollChatToEnd()
-      root.focusPrompt()
+      if (root.opened && root.currentView === "chat") root.focusPrompt()
     })
   }
 
-  function captureScreenNow() {
-    // A screen capture supersedes any pending situation include: its late reply
-    // must not flip the composer back to text context.
-    root.cancelPendingCaptureRequest()
-    captureProc.command = ["python3", root.scriptPath(), "capture", "--mode", "activewindow"]
-    captureProc.running = true
+  function onAskFinished(data) {
+    if (data && data.ok === false && data.error) root.showToast(String(data.error))
+    root.rawStatus = Object.assign({}, root.rawStatus, { state: "idle", headline: "" })
+    root.refresh()
+    root.scrollChatToEnd()
+    if (root.opened && root.currentView === "chat") root.focusPrompt()
   }
 
+  // ── Context actions ───────────────────────────────────────────────────────
+  function attachFileNow(path) {
+    if (!path) return
+    root.runBackend(["inspect-file", "--", String(path)], function (out) {
+      try {
+        var d = JSON.parse(out || "{}")
+        if (!d || !d.ok) { root.showToast((d && d.error) || "Cannot attach file."); return }
+        root.attachedFilePath = String(d.path || path)
+        root.attachedFileName = String(d.filename || "")
+        root.attachedFileSize = String(d.size_str || "")
+        root.attachedFileIsImage = d.is_image === true
+        root.screenContextEnabled = false
+      } catch (e) { root.showToast("Cannot attach file.") }
+    })
+  }
+  function pickFile() {
+    root.runBackend(["pick-file"], function (out) {
+      try {
+        var d = JSON.parse(out || "{}")
+        if (d && d.ok && d.path) root.attachFileNow(d.path)
+      } catch (e) {}
+    })
+  }
   function attachClipboardImage() {
-    clipProc.command = ["python3", root.scriptPath(), "clip-image"]
-    clipProc.running = true
+    root.runBackend(["clip-image"], function (out) {
+      try {
+        var d = JSON.parse(out || "{}")
+        if (!d || !d.ok) { root.showToast((d && d.error) || "Clipboard image unavailable."); return }
+        root.attachedFilePath = String(d.image_path || "")
+        root.attachedFileName = String(d.filename || "clipboard.png")
+        root.attachedFileSize = ""
+        root.attachedFileIsImage = true
+        root.screenContextEnabled = false
+      } catch (e) { root.showToast("Clipboard image unavailable.") }
+    })
   }
-
-  // The only way the composer may take the keyboard. The chat view is hidden,
-  // not destroyed, so an unguarded forceActiveFocus() from any other view (or
-  // from a closed popup) silently hands the keyboard to an input the user
-  // cannot see — which happened from Clear Chat, dictation, sendQuery and every
-  // IPC verb.
-  function focusPrompt() {
-    if (!root.opened || root.currentView !== "chat") return
-    if (promptInput) promptInput.forceActiveFocus()
-  }
-
-  // Qt keeps focus on an item whose ancestor was hidden, and clearing it without
-  // naming a new target leaves the popup with NO focus item, so Escape and the
-  // panel keys stop working. Hand the keyboard to the catcher.
-  function releasePromptFocus() {
-    if (promptInput) promptInput.focus = false
-    if (typeof textBlock !== "undefined" && textBlock) textBlock.focus = false
-    if (typeof codeBlock !== "undefined" && codeBlock) codeBlock.focus = false
-    if (typeof fallbackTextBlock !== "undefined" && fallbackTextBlock) fallbackTextBlock.focus = false
-    if (root.opened && keyCatcher) keyCatcher.forceActiveFocus()
-  }
-
-  function clearChat() {
-    // The backend refuses to clear while a request is live (an in-flight answer
-    // would resurrect the session). Do not fire a command that will be refused
-    // and whose error is invisible: the button is disabled too.
-    if (root.isProcessing) return
-    clearProc.command = ["python3", root.scriptPath(), "clear"]
-    clearProc.running = true
-    root.lastMessageCount = 0
-    Qt.callLater(root.focusPrompt)
-  }
-  function selectEngine(engineId) {
-    root.rawStatus.active_engine = engineId
-    setEngineProc.command = ["python3", root.scriptPath(), "set-engine", engineId]
-    setEngineProc.running = true
-  }
-
-  // Promote the currently resolved engine to Omarchy's default coding agent.
-  // The backend allowlists installed agents only; the status poll picks up
-  // the new default within a refresh cycle.
-  function makeOmarchyDefault() {
-    var resolved = root.rawStatus.resolved_engine || ""
-    if (resolved === "") return
-    omarchyDefaultProc.command = ["python3", root.scriptPath(), "set-omarchy-default", resolved]
-    omarchyDefaultProc.running = true
-  }
-
-  function selectModel(modelId, providerId) {
-    var eng = root.rawStatus.active_engine || "hermes"
-    var cmd = ["python3", root.scriptPath(), "set-model", modelId, "--engine", eng]
-    if (providerId) {
-      cmd.push("--provider")
-      cmd.push(providerId)
-    }
-    setModelProc.command = cmd
-    setModelProc.running = true
-  }
-
-  function toggleVoiceDictation() {
-    if (root.isRecordingVoice) {
-      root.isTranscribingVoice = true
-      dictateStopProc.command = ["python3", root.scriptPath(), "dictate-stop"]
-      dictateStopProc.running = true
-    } else {
-      dictateStartProc.command = ["python3", root.scriptPath(), "dictate-start"]
-      dictateStartProc.running = true
+  function toggleScreenshot() {
+    root.screenContextEnabled = !root.screenContextEnabled
+    if (root.screenContextEnabled) {
+      root.attachedFilePath = ""
+      root.attachedFileName = ""
+      root.attachedFileSize = ""
+      root.attachedFileIsImage = false
     }
   }
-
-  // One nonce shape for every stdin-framed call. It travels in argv (a nonce is
-  // not sensitive) and cannot be produced by the payload by accident.
-  function newStdinToken() {
-    return "EOF-" + Math.random().toString(36).slice(2, 10) + "-" + Date.now().toString(36)
+  function toggleSituationContext(forceOn) {
+    var on = (forceOn === undefined) ? !root.situationContextEnabled : !!forceOn
+    if (!on) { root.situationContextEnabled = false; root.situationData = null; return }
+    root.situationContextEnabled = true
+    root.runBackend(["situation-context"], function (out) {
+      try {
+        var d = JSON.parse(out || "{}")
+        if (d && d.ok) root.situationData = d
+        else { root.situationContextEnabled = false; root.situationData = null; root.showToast((d && d.error) || "Desktop context failed.") }
+      } catch (e) { root.situationContextEnabled = false; root.situationData = null }
+    })
   }
-
+  function toggleSandboxMode() {
+    root.sandboxMode = !root.sandboxMode
+    root.rawStatus = Object.assign({}, root.rawStatus, { sandbox_mode: root.sandboxMode })
+    root.runBackend(["set-sandbox", root.sandboxMode ? "true" : "false"], function () { root.refresh() })
+  }
   function copyText(text) {
     if (!text) return
-    // One Process, one frame: writing a second payload while the first child is
-    // starting would give it a nonce its command line does not carry, and the
-    // backend would refuse a frame it cannot trust. Queue the newer text instead.
-    if (root.copyBusy || copyProc.running) {
-      root.queuedCopyText = text
-      return
-    }
-    root.copyBusy = true
-    // The text goes over stdin: on a host without hidepid argv is readable by any
-    // local process, and what gets copied is often the whole answer.
     var tok = root.newStdinToken()
-    root.pendingCopyPayload = text + "\n" + tok + "\n"
-    copyProc.command = ["python3", root.scriptPath(), "copy", "--text-stdin", "--stdin-end", tok]
-    copyProc.running = true
-    if (root.currentView === "chat") {
-      Qt.callLater(function() { root.focusPrompt() })
-    }
+    root.runBackend(["copy", "--text-stdin", "--stdin-end", tok], null, String(text) + "\n" + tok + "\n")
+  }
+  function clearChat() {
+    if (root.isProcessing) return
+    root.runBackend(["clear"], function () { root.refresh() })
   }
 
-  function compactMemoryNow() {
-    compactProc.command = ["python3", root.scriptPath(), "compact"]
-    compactProc.running = true
+  // ── Settings and memories ─────────────────────────────────────────────────
+  function setEngine(engineId) {
+    root.runBackend(["set-engine", String(engineId)], function () { root.refresh() })
   }
-
-  function addMemoryNow(text, isUser, fromModel) {
-    if (!text || !text.trim()) return
-    if (root.memBusy || addMemProc.running) {
-      root.queuedMem = { text: text, isUser: !!isUser, fromModel: !!fromModel }
-      return
-    }
-    root.memBusy = true
-    var cmd = ["python3", root.scriptPath(), "add-memory"]
-    if (isUser) cmd.push("--user")
-    if (fromModel) cmd.push("--from-model")
-    // Same reason as copyText: memory text is model output, never argv.
+  function setModelFromValue(v) {
+    var s = String(v || "")
+    var i = s.indexOf("|")
+    if (i <= 0) return
+    root.runBackend(["set-model", s.substring(i + 1), "--provider", s.substring(0, i)], function () { root.refresh() })
+  }
+  function makeOmarchyDefault(agent) {
+    if (!agent) return
+    root.runBackend(["set-omarchy-default", String(agent)], function (out) {
+      try {
+        var d = JSON.parse(out || "{}")
+        if (d && d.ok === false) root.showToast(d.error || "Could not change the Omarchy default.")
+      } catch (e) {}
+      root.refresh()
+    })
+  }
+  function setNotificationPref(key) {
+    var cur = Object.assign({}, root.notificationConfig || {})
+    var newVal = !(cur[key] !== false)
+    cur[key] = newVal
+    root.notificationConfig = cur
+    var flag = key === "enabled" ? "--enabled"
+      : key === "on_complete" ? "--complete"
+      : key === "on_blocked" ? "--blocked" : "--error"
+    root.runBackend(["set-notifications", flag, newVal ? "true" : "false"], null)
+  }
+  function testNotification() {
+    root.runBackend(["test-notification", "--event", "complete"], null)
+  }
+  function addMemory(text, isUser) {
+    var clean = String(text || "").trim()
+    if (!clean) return
     var tok = root.newStdinToken()
-    cmd.push("--text-stdin")
-    cmd.push("--stdin-end")
-    cmd.push(tok)
-    root.pendingMemPayload = text + "\n" + tok + "\n"
-    addMemProc.command = cmd
-    addMemProc.running = true
+    var args = ["add-memory"]
+    if (isUser) args.push("--user")
+    args.push("--text-stdin"); args.push("--stdin-end"); args.push(tok)
+    root.runBackend(args, function () { root.refresh() }, clean + "\n" + tok + "\n")
+  }
+  function deleteMemory(memId, isUser) {
+    if (!memId) return
+    var args = ["delete-memory"]
+    if (isUser) args.push("--user")
+    args.push(String(memId))
+    root.runBackend(args, function () { root.refresh() })
   }
 
-  function deleteMemoryNow(memId, isUser) {
-    var cmd = ["python3", root.scriptPath(), "delete-memory"]
-    if (isUser) cmd.push("--user")
-    cmd.push("--")
-    cmd.push(String(memId))
-    delMemProc.command = cmd
-    delMemProc.running = true
+  // ── IPC verb helpers ──────────────────────────────────────────────────────
+  function ipcOpen() {
+    root.currentView = "chat"
+    if (!root.opened) root.open()
+    focusTimer.start()
+    Qt.callLater(root.focusPrompt)
+  }
+  function ipcToggle() {
+    root.toggle()
+    if (root.opened) { root.currentView = "chat"; focusTimer.start(); Qt.callLater(root.focusPrompt) }
+  }
+  function ipcAsk(q, withSituation) {
+    root.currentView = "chat"
+    if (!root.opened) root.open()
+    root.sendQuery(String(q || ""), { situation: withSituation === true })
+  }
+  function ipcSituation() {
+    root.currentView = "chat"
+    if (root.opened && root.situationContextEnabled) root.toggleSituationContext(false)
+    else { root.toggleSituationContext(true); if (!root.opened) root.open() }
+    focusTimer.start()
+    Qt.callLater(root.focusPrompt)
+  }
+  function ipcScreenshot() {
+    root.currentView = "chat"
+    root.toggleScreenshot()
+    if (!root.opened) root.open()
+    focusTimer.start()
+    Qt.callLater(root.focusPrompt)
   }
 
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: pickFileProc
-    command: ["python3", root.scriptPath(), "pick-file"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(pickFileProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok && data.path) {
-            root.attachFileNow(data.path)
-          }
-        } catch (e) {}
-      }
-    }
-  }
   Timer {
     id: focusTimer
     interval: 30
-    running: false
     repeat: false
+    onTriggered: root.focusPrompt()
+  }
+  Timer {
+    id: toastTimer
+    interval: 6000
+    repeat: false
+    onTriggered: root.toastText = ""
+  }
+  Timer {
+    id: askWatchdog
+    repeat: false
+    interval: Math.max(60000, (Number(root.rawStatus.request_timeout_seconds) || 600) * 1000 + 60000)
+    running: askProc.running
     onTriggered: {
-      if (root.opened && root.currentView === "chat" && promptInput) {
-        root.focusPrompt()
-      }
+      askProc.signal(9)
+      askProc.running = false
+      root.rawStatus = Object.assign({}, root.rawStatus, { state: "idle", headline: "" })
+      root.refresh()
     }
+  }
+
+  SequentialAnimation on pulseOpacity {
+    running: root.rawStatus.state === "working"
+    loops: Animation.Infinite
+    NumberAnimation { to: 0.35; duration: 700; easing.type: Easing.InOutQuad }
+    NumberAnimation { to: 1.0; duration: 700; easing.type: Easing.InOutQuad }
   }
 
   onOpenedChanged: {
     if (opened) {
-      // SUPER+A is documented as "opens the widget and focuses the chat input":
-      // returning to whatever tab was left open broke that, and left a hidden
-      // view current while the user typed.
       root.currentView = "chat"
-      // Ask the backend once: it derives and stores the scope of a card minted by an
-      // older build under the history lock, so the card can print what it would run.
-      root.fetchHistory()
-      root.unreadCount = 0
-      root.lastReadMessageCount = (root.historyData && root.historyData.messages) ? root.historyData.messages.length : 0
+      root.refresh()
+      root.toastText = ""
       focusTimer.start()
-      Qt.callLater(function() { root.focusPrompt() })
+      Qt.callLater(function () { if (root.currentView === "chat" && promptInput) promptInput.forceActiveFocus() })
     } else {
-      // Dismissal and close are both this transition. The user closed the
-      // panel, so the include consent ends here: its pending request, staged
-      // capture and chip are dropped, and a late reply can never reach Send.
-      root.endCaptureConsent()
       root.releasePromptFocus()
     }
   }
-
-  onIsProcessingChanged: {
-    if (!isProcessing && root.opened && root.currentView === "chat" && promptInput) {
-      focusTimer.start()
-      Qt.callLater(function() { root.focusPrompt() })
-    }
-  }
-
   onCurrentViewChanged: {
-    if (currentView === "chat") {
-      focusTimer.start()
-      Qt.callLater(function() { root.focusPrompt() })
-    } else {
-      root.releasePromptFocus()
-    }
+    if (currentView === "chat") { focusTimer.start(); Qt.callLater(root.focusPrompt) }
+    else root.releasePromptFocus()
   }
-  readonly property string homeDir: Quickshell.env("HOME") || ""
-  readonly property string bottyDataDir: homeDir ? homeDir + "/.local/share/botty" : ""
+  onIsProcessingChanged: {
+    if (!isProcessing && root.opened && root.currentView === "chat") { focusTimer.start(); Qt.callLater(root.focusPrompt) }
+  }
 
+  // ── File watchers (no polling processes) ──────────────────────────────────
   FileView {
     id: statusFileView
     path: root.bottyDataDir + "/status.json"
@@ -972,23 +528,14 @@ Panel {
     onFileChanged: reload()
     onLoaded: {
       try {
-        var data = JSON.parse(text() || "{}")
-        if (data && data.ok) {
-          root.rawStatus = data
-          if (data.sandbox_mode !== undefined) {
-            root.sandboxMode = data.sandbox_mode
-          }
-          if (data.notifications) {
-            // Merge over the current config: a partial payload used to bind the four
-            // toggles to undefined ("Unable to assign [undefined] to bool").
-            root.notificationConfig = Object.assign({}, root.notificationConfig || {},
-                                                    data.notifications)
-          }
+        var d = JSON.parse(text() || "{}")
+        if (d && d.ok) {
+          root.rawStatus = Object.assign({}, root.rawStatus, d)
+          if (d.sandbox_mode !== undefined) root.sandboxMode = d.sandbox_mode === true
         }
       } catch (e) {}
     }
   }
-
   FileView {
     id: historyFileView
     path: root.bottyDataDir + "/history.json"
@@ -997,893 +544,110 @@ Panel {
     onFileChanged: reload()
     onLoaded: {
       try {
-        var data = JSON.parse(text() || "{}")
-        if (data) {
-          var msgs = data.messages || []
-          var newCount = msgs.length
-          var shouldScroll = (newCount > root.lastMessageCount)
-          root.lastMessageCount = newCount
-          root.historyData = root.clampHistory(data)
-          root.historyRev = (data.rev || 0)
-          if (root.opened) {
-            root.unreadCount = 0
-            root.lastReadMessageCount = newCount
-          } else {
-            if (newCount > root.lastReadMessageCount) {
-              root.unreadCount = newCount - root.lastReadMessageCount
-            }
-          }
-          if (shouldScroll) {
-            root.scrollChatToEnd()
-          }
+        var d = JSON.parse(text() || "{}")
+        if (d && Array.isArray(d.messages)) {
+          var changed = !root.historyData || d.rev !== root.historyRev || d.messages.length !== ((root.historyData.messages || []).length)
+          root.historyData = d
+          root.historyRev = d.rev || 0
+          if (changed) Qt.callLater(root.scrollChatToEnd)
         }
       } catch (e) {}
     }
   }
 
-  // Periodic polls: run ONLY while the agent is actively working
-  // to avoid waking the CPU continuously when idle. History is polled
-  // alongside status so the just-sent user message appears (and the view
-  // follows to the very bottom while pinned) instead of only arriving
-  // with the final answer. fetchHistory() no-ops while a fetch is in
-  // flight, so this is cheap.
-  Timer {
-    // The interval is the user's setting, so changing it really changes the
-    // poll rate (it used to be a hard-coded 1500 while the setting was dead).
-    interval: Math.max(250, root.refreshIntervalSec * 1000)
-    running: (root.rawStatus && root.rawStatus.state === "working") || askProc.running
-    repeat: true
-    triggeredOnStart: false
-    onTriggered: {
-      root.fetchStatus()
-      root.fetchHistory()
-    }
-  }
-
-  // Live pulsing animation for active thinking state
-  property real pulseOpacity: 1.0
-  SequentialAnimation on pulseOpacity {
-    running: root.rawStatus.state === "working"
-    loops: Animation.Infinite
-    NumberAnimation { to: 0.35; duration: 700; easing.type: Easing.InOutQuad }
-    NumberAnimation { to: 1.0; duration: 700; easing.type: Easing.InOutQuad }
-  }
-
-  // Voice recording pulsing animation
-  property real voicePulseOpacity: 1.0
-  SequentialAnimation on voicePulseOpacity {
-    running: root.isRecordingVoice
-    loops: Animation.Infinite
-    NumberAnimation { to: 0.25; duration: 500; easing.type: Easing.InOutQuad }
-    NumberAnimation { to: 1.0; duration: 500; easing.type: Easing.InOutQuad }
-  }
-
-  // ------------------------------------------------------------- Process Handlers
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: statusProc
-    command: ["python3", root.scriptPath(), "status"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(statusProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            root.rawStatus = data
-            if (data.sandbox_mode !== undefined) {
-              root.sandboxMode = data.sandbox_mode
-            }
-            if (data.notifications) {
-              root.notificationConfig = Object.assign({}, root.notificationConfig || {},
-                                                      data.notifications)
-            }
-            if (data.pending_proposals !== undefined) {
-              root.pendingProposals = data.pending_proposals
-            }
-            if (data.approved_proposals !== undefined) {
-              root.approvedProposals = data.approved_proposals
-            }
-            if (data.hermes_enforcement !== undefined) {
-              root.hermesEnforcement = data.hermes_enforcement
-            }
-          }
-        } catch (e) {}
+  // ── Generic one-shot backend runner ───────────────────────────────────────
+  Component {
+    id: runnerComp
+    Process {
+      id: runnerProc
+      property string stdinPayload: ""
+      property var doneCb: null
+      workingDirectory: root.pluginDir
+      onStarted: {
+        if (stdinPayload.length > 0) {
+          runnerProc.write(stdinPayload)
+          runnerProc.stdinPayload = ""
+        }
+      }
+      stdout: StdioCollector {
+        waitForEnd: false
+        onTextChanged: {
+          if (text.length > 4000000) { runnerProc.signal(9); runnerProc.running = false }
+        }
+        onStreamFinished: {
+          var out = text || ""
+          var cb = runnerProc.doneCb
+          Qt.callLater(function () { if (cb) cb(out); runnerProc.destroy() })
+        }
+      }
+      stderr: StdioCollector {
+        waitForEnd: false
+        onTextChanged: { if (text.length > 200000) { runnerProc.signal(9); runnerProc.running = false } }
       }
     }
   }
 
+  // Long-running ask process: streams result only at the end, owns stdin.
   Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: historyProc
-    command: ["python3", root.scriptPath(), "history"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(historyProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok && data.history) {
-            var rrev = data.history.rev || 0
-            if (rrev < root.historyRev) return
-            var msgs = data.history.messages || []
-            var newCount = msgs.length
-            var shouldScroll = (newCount > root.lastMessageCount)
-            root.lastMessageCount = newCount
-            root.historyData = root.clampHistory(data.history)
-            root.historyRev = rrev
-            if (root.opened) {
-              root.unreadCount = 0
-              root.lastReadMessageCount = newCount
-            } else {
-              if (newCount > root.lastReadMessageCount) {
-                root.unreadCount = newCount - root.lastReadMessageCount
-              }
-            }
-            if (shouldScroll) {
-              root.scrollChatToEnd()
-            }
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: inspectProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(inspectProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            root.attachedFilePath = data.path
-            root.attachedFileName = data.filename
-            root.attachedFileSize = data.size_str
-            root.attachedFileIcon = data.icon || "󰈔"
-            root.attachedFileIsImage = Boolean(data.is_image)
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: refuseProc
-    // Local refusals (no staged capture) persist via the backend so they land
-    // in status.json and history.json like every other refusal; the answer is
-    // ignored, the durable record is the point.
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(refuseProc) }
-      onStreamFinished: {
-        root.fetchStatus()
-        root.fetchHistory()
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
     id: askProc
     stdinEnabled: true
+    workingDirectory: root.pluginDir
     onStarted: {
-      if (root.pendingStdinPayload.length > 0) {
-        askProc.write(root.pendingStdinPayload)
-        root.pendingStdinPayload = ""
+      if (root.askPendingPayload.length > 0) {
+        askProc.write(root.askPendingPayload)
+        root.askPendingPayload = ""
       }
     }
     stdout: StdioCollector {
       waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(askProc) }
+      onTextChanged: {
+        if (text.length > 4000000) { askProc.signal(9); askProc.running = false }
+      }
       onStreamFinished: {
-        root.fetchStatus()
-        root.fetchHistory()
+        var data = null
+        try { data = JSON.parse(text || "{}") } catch (e) {}
+        root.onAskFinished(data)
       }
     }
     stderr: StdioCollector {
       waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(askProc) }
-      onStreamFinished: {
-        root.fetchStatus()
-        root.fetchHistory()
-      }
+      onTextChanged: { if (text.length > 200000) { askProc.signal(9); askProc.running = false } }
     }
   }
 
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: captureProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(captureProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            root.attachedFilePath = data.image_path
-            root.attachedFileName = data.filename
-            root.attachedFileSize = "Capture"
-            root.attachedFileIcon = "󰄀"
-            root.attachedFileIsImage = true
-            root.screenContextEnabled = true
-            root.situationContextEnabled = false
-            root.lastCaptureInfo = data
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: situationProc
-    command: ["python3", root.scriptPath(), "situation-context"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(situationProc) }
-      onStreamFinished: {
-        var data = null
-        try {
-          data = JSON.parse(text || "{}")
-        } catch (e) {
-          data = null
-        }
-        // Request binding: only the reply for the include request that is
-        // pending NOW may be adopted. A reply for request A arriving after B
-        // started is discarded whole (never promoted to the current composer).
-        if (!root.captureReplyMatches(data)) return
-        var rid = String(root.pendingCaptureRequestId)
-        root.pendingCaptureRequestId = ""
-        if (!data.ok) {
-          // A failed include clears the staged capture and any IPC query bound
-          // to it: the next Send is refused, never given an earlier capture.
-          root.selectionCapture = null
-          root.stagedCaptureRequestId = ""
-          root.situationData = null
-          root.screenContextEnabled = false
-          root.pendingIpcQuery = ""
-          root.pendingIpcRequestId = ""
-          var refusal = "Desktop Context not captured: the include request failed. Select the text and click Include again."
-          root.rawStatus.last_error = refusal
-          root.rawStatus.state = "error"
-          root.rawStatus.headline = "Desktop Context failed"
-          root.showToast(refusal, true)
-          refuseProc.command = ["python3", root.scriptPath(), "local-refusal", "--message", refusal]
-          refuseProc.running = false
-          refuseProc.running = true
-          return
-        }
-        root.situationData = data
-        root.situationContextEnabled = true
-        root.screenContextEnabled = false
-        // Include-time capture: whatever the backend read RIGHT NOW is what
-        // the user chose to include. The stamped id travels with the composer
-        // state and the submit hands the captured value back — Send never
-        // re-reads the selection (HANCORE #16527).
-        if (data.selection && data.selection.length > 0 && data.selection_capture && data.selection_capture.capture_id) {
-          root.selectionCapture = {
-            capture_id: String(data.selection_capture.capture_id),
-            text: String(data.selection_capture.text || data.selection),
-            request_id: rid
-          }
-          root.stagedCaptureRequestId = rid
-        } else {
-          root.selectionCapture = null
-          root.stagedCaptureRequestId = ""
-        }
-        // An IPC captureAndAsk staged a query: send it only when THIS reply is
-        // the request that staged it; otherwise it is dropped, not reused.
-        if (root.pendingIpcQuery.length > 0 && root.pendingIpcRequestId === rid) {
-          var q = root.pendingIpcQuery
-          root.pendingIpcQuery = ""
-          root.pendingIpcRequestId = ""
-          root.sendQuery(q, "", false, true)
-        } else if (root.pendingIpcQuery.length > 0) {
-          root.pendingIpcQuery = ""
-          root.pendingIpcRequestId = ""
-        }
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: discardCaptureProc
-    command: ["python3", root.scriptPath(), "discard-capture"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(discardCaptureProc) }
-      // The answer is only a count; the durable effect is the file removal and
-      // the revocation marker on the backend. Nothing to mirror into the UI.
-      onStreamFinished: {}
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: logsProc
-    command: ["python3", root.scriptPath(), "logs"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(logsProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            root.logsData = data
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: clearLogsProc
-    command: ["python3", root.scriptPath(), "clear-logs"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(clearLogsProc) }
-      onStreamFinished: {
-        root.fetchLogs()
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: setSandboxProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(setSandboxProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok && data.sandbox_mode !== undefined) {
-            root.sandboxMode = data.sandbox_mode
-          }
-        } catch (e) {}
-        root.fetchStatus()
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: getSandboxProc
-    command: ["python3", root.scriptPath(), "get-sandbox"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(getSandboxProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok && data.sandbox_mode !== undefined) {
-            root.sandboxMode = data.sandbox_mode
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: setNotifProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(setNotifProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok && data.notifications) {
-            root.notificationConfig = data.notifications
-          }
-        } catch (e) {}
-        root.fetchStatus()
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: getNotifProc
-    command: ["python3", root.scriptPath(), "get-notifications"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(getNotifProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok && data.notifications) {
-            root.notificationConfig = data.notifications
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: testNotifProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(testNotifProc) }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: clipProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(clipProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            root.attachedFilePath = data.image_path
-            root.attachedFileName = data.filename
-            root.attachedFileSize = "Clipboard"
-            root.attachedFileIcon = "󰋩"
-            root.attachedFileIsImage = true
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: clearProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(clearProc) }
-      onStreamFinished: {
-        root.fetchStatus()
-        root.fetchHistory()
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: enginesProc
-    command: ["python3", root.scriptPath(), "engines"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(enginesProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            root.enginesData = data
-            root.rawStatus.active_engine = data.active_engine
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: setEngineProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(setEngineProc) }
-      onStreamFinished: {
-        root.fetchStatus()
-        root.fetchModels(root.rawStatus.active_engine)
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: omarchyDefaultProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(omarchyDefaultProc) }
-      onStreamFinished: {
-        root.fetchStatus()
-        if (!enginesProc.running) enginesProc.running = true
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: modelsProc
-    command: ["python3", root.scriptPath(), "models", "--engine", (root.rawStatus.active_engine || "hermes")]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(modelsProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            root.modelsCatalog = data
-            root.rawStatus.active_model = data.active_model
-            root.rawStatus.active_provider = data.active_provider
-            // Preserve the user's provider tab: only initialise or repair
-            // selectedProviderId, never clobber it on background refreshes.
-            // Otherwise browsing any provider snaps back to the active one
-            // ("redirects to the OpenCode Go page") and selection feels broken.
-            var providers = data.providers || []
-            var stillExists = false
-            for (var i = 0; i < providers.length; i++) {
-              if (providers[i].id === root.selectedProviderId) { stillExists = true; break }
-            }
-            if (!root.selectedProviderId || !stillExists) {
-              if (data.active_provider && providers.some(function(p) { return p.id === data.active_provider })) {
-                root.selectedProviderId = data.active_provider
-              } else if (providers.length > 0) {
-                root.selectedProviderId = providers[0].id
-              }
-            }
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: setModelProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(setModelProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            // Apply immediately so the UI reflects the switch without
-            // waiting for the fetch round-trip.
-            if (data.model) root.rawStatus.active_model = data.model
-            if (data.provider) {
-              root.rawStatus.active_provider = data.provider
-              root.selectedProviderId = data.provider
-            }
-          }
-        } catch (e) {}
-        root.fetchStatus()
-        root.fetchModels()
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: dictateStartProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(dictateStartProc) }
-      onStreamFinished: {
-        var data = null
-        try {
-          data = JSON.parse(text || "{}")
-        } catch (e) {
-          data = null
-        }
-        if (!data || !data.ok || !data.recording) {
-          root.isRecordingVoice = false
-          var msg = (data && data.error) || "Could not start voice recording."
-          root.rawStatus.last_error = msg
-          root.showToast(msg, true)
-          return
-        }
-        root.isRecordingVoice = true
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: dictateStopProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(dictateStopProc) }
-      onStreamFinished: {
-        root.isRecordingVoice = false
-        root.isTranscribingVoice = false
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok && data.text) {
-            var current = promptInput.text.trim()
-            promptInput.text = current.length > 0 ? (current + " " + data.text) : data.text
-            root.focusPrompt()
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: memoriesProc
-    command: ["python3", root.scriptPath(), "memories"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(memoriesProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            root.memoriesData = data.memories || []
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: vaultProc
-    command: ["python3", root.scriptPath(), "vault-status"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(vaultProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            root.vaultSecurity = data
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: delMemProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(delMemProc) }
-      onStreamFinished: {
-        root.fetchStatus()
-        root.fetchMemories()
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: proposalsProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(proposalsProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            var pending = []
-            var approved = []
-            var all = data.proposals || []
-            for (var i = 0; i < all.length; i++) {
-              if (all[i].status === "pending") pending.push(all[i])
-              else if (all[i].status === "approved") approved.push(all[i])
-            }
-            root.proposalsData = all
-            root.pendingProposals = pending.length
-            root.approvedProposals = approved.length
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: reviewPropProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(reviewPropProc) }
-      onStreamFinished: {
-        root.fetchStatus()
-        root.fetchMemories()
-        root.fetchHistory()
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: skillsProc
-    command: ["python3", root.scriptPath(), "skills"]
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(skillsProc) }
-      onStreamFinished: {
-        try {
-          var data = JSON.parse(text || "{}")
-          if (data && data.ok) {
-            root.skillsData = data.skills || []
-          }
-        } catch (e) {}
-      }
-    }
-  }
-
-  Process {
-    onRunningChanged: { if (running) root.procWatchStart(this); else root.procWatchStop(this) }
-    id: compactProc
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(compactProc) }
-      onStreamFinished: {
-        root.fetchStatus()
-        root.fetchMemories()
-        root.fetchHistory()
-      }
-    }
-  }
-
-  Process {
-    id: addMemProc
-    stdinEnabled: true
-    onStarted: {
-      if (root.pendingMemPayload.length > 0) {
-        addMemProc.write(root.pendingMemPayload)
-        root.pendingMemPayload = ""
-      }
-    }
-    onRunningChanged: {
-      if (running) root.procWatchStart(this); else root.procWatchStop(this)
-      if (running) return
-      root.memBusy = false
-      if (root.queuedMem !== null) {
-        var next = root.queuedMem
-        root.queuedMem = null
-        root.addMemoryNow(next.text, next.isUser, next.fromModel)
-      }
-    }
-    stdout: StdioCollector {
-      waitForEnd: false
-      onTextChanged: { if (text.length > root.maxCollectorChars) root.procOutputOverflow(addMemProc) }
-      onStreamFinished: {
-        root.fetchStatus()
-        root.fetchMemories()
-      }
-    }
-  }
-
-  Process {
-    id: copyProc
-    stdinEnabled: true
-    onStarted: {
-      if (root.pendingCopyPayload.length > 0) {
-        copyProc.write(root.pendingCopyPayload)
-        root.pendingCopyPayload = ""
-      }
-    }
-    onRunningChanged: {
-      if (running) root.procWatchStart(this); else root.procWatchStop(this)
-      if (running) return
-      root.copyBusy = false
-      if (root.queuedCopyText.length > 0) {
-        var next = root.queuedCopyText
-        root.queuedCopyText = ""
-        root.copyText(next)
-      }
-    }
-  }
-
-  // ------------------------------------------------------------- IPC Handlers
+  // ── IPC handlers ──────────────────────────────────────────────────────────
   IpcHandler {
     enabled: true
     target: root.ipcTarget
-    function open(): void { root.open(); focusTimer.start(); Qt.callLater(function() { root.focusPrompt() }) }
+    function open(): void { root.ipcOpen() }
     function close(): void { root.close() }
-    function toggle(): void { root.toggle(); if (root.opened) { focusTimer.start(); Qt.callLater(function() { root.focusPrompt() }) } }
-    function refresh(): void { root.fetchStatus(); root.fetchHistory() }
-    // The sibling verbs switch to the chat view first; without it the query ran
-    // behind whatever view was current and the answer was never shown.
-    function ask(query: string): void { root.currentView = "chat"; root.open(); focusTimer.start(); root.sendQuery(query, "", false, false) }
-    // IPC verbs must go through the same include-time capture as the composer:
-    // stage the situation context first (which stamps the capture id), then send
-    // with the composer flag on so the capture rides the frame.
-    function captureAndAsk(query: string): void {
-      root.currentView = "chat"
-      root.open()
-      focusTimer.start()
-      root.pendingIpcQuery = String(query || "")
-      root.fetchSituationContext(true)
-    }
-    function situationContext(): void {
-      root.currentView = "chat"
-      if (root.opened && root.situationContextEnabled) {
-        root.situationContextEnabled = false
-        root.situationData = null
-        root.cancelPendingCaptureRequest()
-        root.selectionCapture = null
-      } else {
-        root.fetchSituationContext()
-        if (!root.opened) {
-          root.toggle()
-        }
-        focusTimer.start()
-        Qt.callLater(function() { root.focusPrompt() })
-      }
-    }
-    function captureWindowContext(): void {
-      root.situationContext()
-    }
-    function captureScreenshot(): void {
-      root.currentView = "chat"
-      if (root.opened && root.screenContextEnabled) {
-        root.screenContextEnabled = false
-        root.attachedFilePath = ""
-        root.lastCaptureInfo = null
-      } else {
-        root.captureScreenNow()
-        if (!root.opened) {
-          root.toggle()
-        }
-        focusTimer.start()
-        Qt.callLater(function() { root.focusPrompt() })
-      }
-    }
+    function toggle(): void { root.ipcToggle() }
+    function refresh(): void { root.refresh() }
+    function ask(query: string): void { root.ipcAsk(query, false) }
+    function captureAndAsk(query: string): void { root.ipcAsk(query, true) }
+    function situationContext(): void { root.ipcSituation() }
+    function captureWindowContext(): void { root.ipcSituation() }
+    function captureScreenshot(): void { root.ipcScreenshot() }
+    function attach(path: string): void { root.attachFileNow(path) }
+    function clear(): void { root.clearChat() }
+  }
+  IpcHandler {
+    enabled: true
+    target: "botty"
+    function open(): void { root.ipcOpen() }
+    function close(): void { root.close() }
+    function toggle(): void { root.ipcToggle() }
+    function refresh(): void { root.refresh() }
+    function ask(query: string): void { root.ipcAsk(query, false) }
+    function captureAndAsk(query: string): void { root.ipcAsk(query, true) }
+    function situationContext(): void { root.ipcSituation() }
+    function captureWindowContext(): void { root.ipcSituation() }
+    function captureScreenshot(): void { root.ipcScreenshot() }
     function attach(path: string): void { root.attachFileNow(path) }
     function clear(): void { root.clearChat() }
   }
 
-  IpcHandler {
-    enabled: true
-    target: "botty"
-    function open(): void { if (!root.opened) root.toggle(); focusTimer.start(); Qt.callLater(function() { root.focusPrompt() }) }
-    function close(): void { if (root.opened) root.toggle() }
-    function toggle(): void { root.toggle(); if (root.opened) { focusTimer.start(); Qt.callLater(function() { root.focusPrompt() }) } }
-    function refresh(): void { root.fetchStatus(); root.fetchHistory() }
-    function ask(query: string): void { root.currentView = "chat"; if (!root.opened) root.toggle(); focusTimer.start(); root.sendQuery(query, "", false, false) }
-    function captureAndAsk(query: string): void {
-      root.currentView = "chat"
-      if (!root.opened) root.toggle()
-      focusTimer.start()
-      root.pendingIpcQuery = String(query || "")
-      root.fetchSituationContext(true)
-    }
-    function situationContext(): void {
-      root.currentView = "chat"
-      if (root.opened && root.situationContextEnabled) {
-        root.situationContextEnabled = false
-        root.situationData = null
-        root.cancelPendingCaptureRequest()
-        root.selectionCapture = null
-      } else {
-        root.fetchSituationContext()
-        if (!root.opened) {
-          root.toggle()
-        }
-        focusTimer.start()
-        Qt.callLater(function() { root.focusPrompt() })
-      }
-    }
-    function captureWindowContext(): void {
-      root.situationContext()
-    }
-    function captureScreenshot(): void {
-      root.currentView = "chat"
-      if (root.opened && root.screenContextEnabled) {
-        root.screenContextEnabled = false
-        root.attachedFilePath = ""
-        root.lastCaptureInfo = null
-      } else {
-        root.captureScreenNow()
-        if (!root.opened) {
-          root.toggle()
-        }
-        focusTimer.start()
-        Qt.callLater(function() { root.focusPrompt() })
-      }
-    }
-    function attach(path: string): void { root.attachFileNow(path) }
-    function clear(): void { root.clearChat() }
-  }
-  // ------------------------------------------------------------- Bar Button (Icon Mode)
+  // ── Bar widget ────────────────────────────────────────────────────────────
   BarIconButton {
     id: button
     anchors.fill: parent
@@ -1897,17 +661,11 @@ Panel {
       : root.barForeground
     opacity: root.showStatusInBar && root.rawStatus.state === "working" ? root.pulseOpacity : 1.0
 
-    onPressed: function(buttonCode) {
+    onPressed: function (buttonCode) {
       if (buttonCode === Qt.RightButton) {
-        if (root.opened && root.situationContextEnabled) {
-          root.situationContextEnabled = false
-          root.situationData = null
-          root.cancelPendingCaptureRequest()
-          root.selectionCapture = null
-        } else {
-          root.fetchSituationContext()
-          root.open()
-        }
+        if (root.situationContextEnabled) root.toggleSituationContext(false)
+        else root.toggleSituationContext(true)
+        root.ipcOpen()
       } else {
         root.toggle()
       }
@@ -1915,9 +673,8 @@ Panel {
 
     Rectangle {
       id: iconDot
-      visible: (root.showStatusInBar || root.pendingPermissionId !== "") && ((!root.opened && root.unreadCount > 0)
-               || root.pendingPermissionId !== ""
-               || root.rawStatus.state === "working" || root.rawStatus.state === "error")
+      visible: root.showStatusInBar && (root.pendingPermissionId !== ""
+        || root.rawStatus.state === "working" || root.rawStatus.state === "error")
       anchors.top: parent.top
       anchors.right: parent.right
       anchors.topMargin: Style.space(3)
@@ -1931,7 +688,6 @@ Panel {
     }
   }
 
-  // ------------------------------------------------------------- Bar Button (Data / Status Mode)
   Item {
     id: dataButton
     anchors.fill: parent
@@ -1940,15 +696,9 @@ Panel {
     function triggerPress(buttonCode) {
       if (root.bar) root.bar.hideTooltip(dataButton)
       if (buttonCode === Qt.RightButton) {
-        if (root.opened && root.situationContextEnabled) {
-          root.situationContextEnabled = false
-          root.situationData = null
-          root.cancelPendingCaptureRequest()
-          root.selectionCapture = null
-        } else {
-          root.fetchSituationContext()
-          root.open()
-        }
+        if (root.situationContextEnabled) root.toggleSituationContext(false)
+        else root.toggleSituationContext(true)
+        root.ipcOpen()
       } else {
         root.toggle()
       }
@@ -1975,10 +725,6 @@ Panel {
 
       Text {
         textFormat: Text.PlainText
-        // A pending card outranks the last-request snippet in every text mode:
-        // Status mode used to show the previous query while a write waited.
-        // Compact mode used to map a stale "Permission Required" headline to APPROVE
-        // long after the card expired; the card scan is the only source of truth.
         text: root.pendingPermissionId !== ""
           ? Model.statusBadgeText("waiting", "Permission Required")
           : (root.barDisplay.toLowerCase() === "compact")
@@ -1991,9 +737,8 @@ Panel {
       }
 
       Rectangle {
-        visible: (root.showStatusInBar || root.pendingPermissionId !== "") && ((!root.opened && root.unreadCount > 0)
-               || root.pendingPermissionId !== ""
-               || root.rawStatus.state === "working" || root.rawStatus.state === "error")
+        visible: root.showStatusInBar && (root.pendingPermissionId !== ""
+          || root.rawStatus.state === "working" || root.rawStatus.state === "error")
         width: Style.space(6)
         height: Style.space(6)
         radius: width / 2
@@ -2007,12 +752,11 @@ Panel {
       anchors.fill: parent
       acceptedButtons: Qt.LeftButton | Qt.RightButton
       hoverEnabled: true
-      onClicked: function(mouse) { dataButton.triggerPress(mouse.button) }
+      onClicked: function (mouse) { dataButton.triggerPress(mouse.button) }
       onContainsMouseChanged: {
         if (!root.bar) return
         if (containsMouse) root.bar.showTooltip(dataButton,
-                                               Model.getTooltipText(root.rawStatus,
-                                                                    root.pendingPermissionId !== ""))
+          Model.getTooltipText(root.rawStatus, root.pendingPermissionId !== ""))
         else root.bar.hideTooltip(dataButton)
       }
       Component.onCompleted: if (root.bar && root.bar.registerClickTarget) root.bar.registerClickTarget(dataButton)
@@ -2020,7 +764,7 @@ Panel {
     }
   }
 
-  // ------------------------------------------------------------- Main Popup Card
+  // ── Popup ─────────────────────────────────────────────────────────────────
   KeyboardPanel {
     id: popup
     anchorItem: root.barShowsText ? dataButton : button
@@ -2029,2939 +773,945 @@ Panel {
     open: root.opened
     focusTarget: keyCatcher
     contentWidth: Style.space(560)
-    readonly property real baseContentHeight: Style.space(680)
-    readonly property real extraInputHeight: (root.currentView === "chat" && typeof promptInputContainer !== "undefined" && promptInputContainer)
-      ? Math.max(0, promptInputContainer.implicitHeight - Style.space(32))
-      : 0
-    contentHeight: Math.min(baseContentHeight + extraInputHeight, popup.availableCardHeight > 0 ? popup.availableCardHeight : Style.space(850))
-
-    onOpenChanged: {
-      if (open) {
-        statusFileView.reload()
-        historyFileView.reload()
-        root.fetchStatus()
-        root.fetchHistory()
-        root.fetchModels()
-        focusTimer.start()
-        Qt.callLater(function() {
-          if (root.currentView === "chat" && promptInput) {
-            root.focusPrompt()
-          }
-        })
-      }
-    }
+    contentHeight: Math.min(Style.space(660), popup.availableCardHeight > 0 ? popup.availableCardHeight : Style.space(780))
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      // A hidden view must not hold a live text input: the chat view is only
-      // made invisible, its prompt TextArea survives, and Qt does not clear
-      // keyboard focus when an ancestor is hidden. Without the opened/view
-      // guards the catcher stayed blocked on the Memories and Settings tabs, so
-      // keys fell through to the invisible prompt and Enter there could send a
-      // query from a view the user was not looking at.
       blocked: (root.opened && root.currentView === "chat" && promptInput && promptInput.activeFocus)
-        || (root.opened && root.currentView === "memories" && newMemLoader.item && newMemLoader.item.inputActiveFocus)
-        || (root.opened && root.currentView === "settings" && modelDropdown.popupOpen)
-
-      onMoveRequested: function(dx, dy) {
-        if (root.currentView === "chat" && dy !== 0) {
-          root.scrollChat(dy > 0 ? 1 : -1)
-        }
-      }
-
+        || (root.opened && root.currentView === "memories" && memoriesLoader.item && memoriesLoader.item.activeInputFocus)
+        || (root.opened && root.currentView === "settings" && settingsLoader.item && settingsLoader.item.dropdownOpen)
+      onMoveRequested: function (dx, dy) { if (root.currentView === "chat" && dy !== 0) root.scrollChat(dy > 0 ? 1 : -1) }
       onCloseRequested: root.close()
-
-      onTextKey: function(t) {
-        if (root.opened && root.currentView === "chat" && promptInput) {
+      onTextKey: function (t) {
+        if (!root.opened) return
+        if (root.currentView === "chat" && promptInput) {
           root.focusPrompt()
-          promptInput.text = promptInput.text + t
+          promptInput.insert(promptInput.cursorPosition, t)
+        } else if (root.currentView === "memories" && memoriesLoader.item) {
+          memoriesLoader.item.typeKey(t)
         }
       }
 
       ColumnLayout {
         anchors.fill: parent
         anchors.margins: Style.space(6)
-        spacing: Style.space(10)
-      // ========================================================= Header Row
-      RowLayout {
-        Layout.fillWidth: true
-        spacing: Style.space(12)
+        spacing: Style.space(8)
 
-        BorderSurface {
-          implicitWidth: Style.space(38)
-          implicitHeight: Style.space(38)
-          radius: Style.space(19)
-          color: root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning), 0.15)
-          borderSpec: Border.controlSpec("normal", root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning), 0.4), root.accent)
-
-          Text {
-            textFormat: Text.PlainText
-            anchors.centerIn: parent
-            text: Model.statusIcon(root.rawStatus.state)
-            color: Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent, root.warning)
-            font.family: root.fontFamily
-            font.pixelSize: Style.space(20)
-            opacity: root.showStatusInBar && root.rawStatus.state === "working" ? root.pulseOpacity : 1.0
-          }
-        }
-
-        ColumnLayout {
+        // ── Header ──────────────────────────────────────────────────────────
+        RowLayout {
           Layout.fillWidth: true
-          spacing: Style.space(2)
+          spacing: Style.space(10)
+
+          BorderSurface {
+            implicitWidth: Style.space(36)
+            implicitHeight: Style.space(36)
+            radius: Style.space(18)
+            color: root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning), 0.15)
+            borderSpec: Border.controlSpec("normal", root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning), 0.4), root.accent)
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: Model.statusIcon(root.rawStatus.state)
+              color: Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent, root.warning)
+              font.family: root.fontFamily
+              font.pixelSize: Style.space(18)
+              opacity: root.rawStatus.state === "working" ? root.pulseOpacity : 1.0
+            }
+          }
+
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 1
+            RowLayout {
+              spacing: Style.space(6)
+              Text {
+                text: "Botty"
+                textFormat: Text.PlainText
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.title
+                font.bold: true
+              }
+              Rectangle {
+                radius: Style.space(4)
+                color: root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning), 0.2)
+                border.width: 1
+                border.color: root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning), 0.5)
+                implicitWidth: statusText.implicitWidth + Style.space(8)
+                implicitHeight: statusText.implicitHeight + Style.space(3)
+                Text {
+                  id: statusText
+                  anchors.centerIn: parent
+                  text: Model.statusBadgeText(root.rawStatus.state,
+                            root.pendingPermissionId !== "" ? "Permission Required" : "")
+                  textFormat: Text.PlainText
+                  color: Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent, root.warning)
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.space(9)
+                  font.bold: true
+                }
+              }
+            }
+            Text {
+              text: root.engineSummary()
+              textFormat: Text.PlainText
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
+              Layout.fillWidth: true
+            }
+          }
 
           RowLayout {
-            spacing: Style.space(6)
-
-            Text {
-              textFormat: Text.PlainText
-              text: "Botty 🐼"
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.title
-              font.bold: true
+            spacing: Style.space(2)
+            Button {
+              iconText: "󰭹"
+              tooltipText: "Chat"
+              selected: root.currentView === "chat"
+              implicitWidth: Style.space(30)
+              implicitHeight: Style.space(30)
+              onClicked: root.currentView = "chat"
             }
-
-            Rectangle {
-              radius: Style.space(4)
-              color: root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning), 0.2)
-              border.color: root.alpha(Model.statusColor(root.rawStatus.state, root.accent, root.accent, root.urgent, root.warning), 0.5)
-              border.width: 1
-              implicitWidth: statusText.implicitWidth + Style.space(8)
-              implicitHeight: statusText.implicitHeight + Style.space(3)
-
-              Text {
-                id: statusText
-                anchors.centerIn: parent
-                text: Model.statusBadgeText(root.rawStatus.state,
-                                    root.pendingPermissionId !== "" ? "Permission Required" : "")
-                textFormat: Text.PlainText
-                font.family: root.fontFamily
-                font.pixelSize: Style.space(9)
-                font.bold: true
-                color: Model.statusColor(root.rawStatus.state, root.foreground, root.accent, root.urgent, root.warning)
-              }
+            Button {
+              iconText: "󰋚"
+              tooltipText: "Memories & Skills"
+              selected: root.currentView === "memories"
+              implicitWidth: Style.space(30)
+              implicitHeight: Style.space(30)
+              onClicked: { root.currentView = "memories"; root.refresh() }
             }
-
-          }
-
-          Text {
-            text: (root.rawStatus.active_model || "ox-alpha-free") + " (" + (root.rawStatus.active_provider || "opencode-go") + ")"
-            textFormat: Text.PlainText
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            elide: Text.ElideRight
-            Layout.fillWidth: true
+            Button {
+              iconText: "󰒓"
+              tooltipText: "Settings"
+              selected: root.currentView === "settings"
+              implicitWidth: Style.space(30)
+              implicitHeight: Style.space(30)
+              onClicked: { root.currentView = "settings"; root.refresh() }
+            }
+            Button {
+              iconText: "󰆴"
+              tooltipText: "Clear chat"
+              visible: root.currentView === "chat" && !root.isProcessing
+              implicitWidth: Style.space(30)
+              implicitHeight: Style.space(30)
+              onClicked: root.clearChat()
+            }
+            Button {
+              iconText: "󰅖"
+              tooltipText: "Close"
+              implicitWidth: Style.space(30)
+              implicitHeight: Style.space(30)
+              onClicked: root.close()
+            }
           }
         }
 
-        // Header View Switchers & Action Buttons
-        RowLayout {
-          spacing: Style.space(4)
-
-          Button {
-            iconText: "󰭹"
-            tooltipText: "Chat"
-            selected: root.currentView === "chat"
-            implicitWidth: Style.space(32)
-            implicitHeight: Style.space(32)
-            onClicked: root.currentView = "chat"
-          }
-
-          Button {
-            iconText: "󰈙"
-            tooltipText: "Agent Logs & Full Responses"
-            selected: root.currentView === "logs"
-            implicitWidth: Style.space(32)
-            implicitHeight: Style.space(32)
-            onClicked: {
-              root.selectedMsgLog = null
-              root.currentView = "logs"
-              root.fetchLogs()
-            }
-          }
-
-          Button {
-            iconText: "󰋚"
-            tooltipText: (() => {
-              var parts = []
-              if (root.pendingProposals > 0) parts.push(root.pendingProposals + " pending")
-              if (root.approvedProposals > 0) parts.push(root.approvedProposals + " approved")
-              if (parts.length > 0) return "Memories & Skills — " + parts.join(", ")
-              return "Memories & Skills"
-            })()
-            selected: root.currentView === "memories"
-            implicitWidth: Style.space(32)
-            implicitHeight: Style.space(32)
-            // Badge dot when proposals await review or have been approved
-            Rectangle {
-              visible: root.pendingProposals > 0 || root.approvedProposals > 0
-              anchors.top: parent.top
-              anchors.right: parent.right
-              width: Style.space(9)
-              height: Style.space(9)
-              radius: width / 2
-              color: root.pendingProposals > 0 ? root.warning : root.accent
-            }
-            onClicked: {
-              root.currentView = "memories"
-              root.fetchMemories()
-              root.fetchSkills()
-            }
-          }
-
-          Button {
-            iconText: "󰒓"
-            tooltipText: "Agents, Providers & Models"
-            selected: root.currentView === "settings"
-            implicitWidth: Style.space(32)
-            implicitHeight: Style.space(32)
-            onClicked: {
-              root.currentView = "settings"
-              root.fetchModels()
-            }
-          }
-
-          Button {
-            iconText: "󰆴"
-            tooltipText: "Clear Chat"
-            implicitWidth: Style.space(32)
-            implicitHeight: Style.space(32)
-            // The shared Button renders no disabled state, so hiding is the only
-            // honest way to not offer a click that does nothing.
-            visible: !root.isProcessing
-            onClicked: root.clearChat()
-          }
-
-          Button {
-            iconText: "󰅖"
-            tooltipText: "Close Panel"
-            implicitWidth: Style.space(32)
-            implicitHeight: Style.space(32)
-            onClicked: root.close()
-          }
+        Rectangle {
+          Layout.fillWidth: true
+          height: 1
+          color: root.alpha(root.foreground, 0.10)
         }
-      }
 
-      PanelSeparator { Layout.fillWidth: true }
+        Item {
+          id: viewHost
+          Layout.fillWidth: true
+          Layout.fillHeight: true
 
-      // ========================================================= VIEW: CHAT
-      Item {
-        id: chatViewItem
-        visible: root.currentView === "chat"
-        Layout.fillWidth: true
-        Layout.fillHeight: true
-
-        MouseArea {
-          anchors.fill: parent
-          z: -1
-          onClicked: root.focusPrompt()
-        }
-        ColumnLayout {
-          anchors.fill: parent
-          spacing: Style.space(8)
-
-          // Scrollable Chat Message List Container
+          // ── CHAT ──────────────────────────────────────────────────────────
           Item {
-            id: chatListContainer
-            Layout.fillWidth: true
-            Layout.fillHeight: true
+            id: chatViewItem
+            anchors.fill: parent
+            visible: root.currentView === "chat"
 
-            Flickable {
-              id: chatFlick
+            MouseArea {
               anchors.fill: parent
-              contentWidth: width
-              contentHeight: chatCol.height
-              clip: true
-              boundsBehavior: Flickable.StopAtBounds
-              flickableDirection: Flickable.VerticalFlick
+              z: -1
+              onClicked: root.focusPrompt()
+            }
 
-              ScrollBar.vertical: ThemedScrollBar {
-                id: chatVerticalScrollBar
-                policy: ScrollBar.AsNeeded
-                active: true
-                // Slightly outside the Flickable's right edge (inside the
-                // panel gutter) so the thumb never sits on top of text.
-                anchors.right: parent.right
-                anchors.rightMargin: -Style.space(4)
-              }
+            ColumnLayout {
+              anchors.fill: parent
+              spacing: Style.space(6)
 
-              // Follow the tail while pinned: safe here because setting
-              // contentY cannot change contentHeight in a plain Flickable
-              // (the old ListView estimation feedback loop is gone).
-              // Covers new messages AND streaming growth of the last one.
-              onContentHeightChanged: {
-                if (root.autoScrollPinned && !dragging) {
-                  contentY = Math.max(0, contentHeight - height)
-                }
-              }
-
-              onContentYChanged: {
-                if (dragging || flicking) {
-                  root.autoScrollPinned = atYEnd
-                }
-              }
-
-              onMovementStarted: {
-                root.autoScrollPinned = atYEnd
-              }
-
-              onMovementEnded: {
-                root.autoScrollPinned = atYEnd
-              }
-
-              Keys.onPressed: function(event) {
-                if (event.key === Qt.Key_Up) {
-                  root.scrollChat(-1)
-                  event.accepted = true
-                  root.focusPrompt()
-                  return
-                }
-                if (event.key === Qt.Key_Down) {
-                  root.scrollChat(1)
-                  event.accepted = true
-                  root.focusPrompt()
-                  return
-                }
-                if (event.key === Qt.Key_PageUp) {
-                  root.scrollChat(-4)
-                  event.accepted = true
-                  root.focusPrompt()
-                  return
-                }
-                if (event.key === Qt.Key_PageDown) {
-                  root.scrollChat(4)
-                  event.accepted = true
-                  root.focusPrompt()
-                  return
-                }
-                if (event.key === Qt.Key_Escape) {
-                  root.close()
-                  event.accepted = true
-                  return
-                }
-                if (event.text && event.text.length > 0 && promptInput && !promptInput.activeFocus
-                    && root.opened && root.currentView === "chat") {
-                  root.focusPrompt()
-                  promptInput.text = promptInput.text + event.text
-                  event.accepted = true
-                  return
-                }
-              }
-              Column {
-                id: chatCol
-                width: chatFlick.width
-                spacing: Style.space(10)
-
-                // Older-message paging: one quiet row, no card.
-                RowLayout {
-                  visible: root.chatTotalMessages() > 10
-                  width: chatCol.width
-                  spacing: Style.space(6)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    visible: root.chatHiddenCount() > 0
-                    text: root.chatHiddenCount() + " older messages"
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    color: root.muted
-                  }
-
-                  Button {
-                    visible: root.chatHiddenCount() > 0
-                    text: "+ 20 more"
-                    fontSize: Style.space(10)
-                    implicitHeight: Style.space(22)
-                    onClicked: root.chatShowMore()
-                  }
-
-                  Button {
-                    visible: root.chatHiddenCount() > 0
-                    text: "Show all"
-                    fontSize: Style.space(10)
-                    implicitHeight: Style.space(22)
-                    onClicked: root.chatShowAllFn()
-                  }
-
-                  Button {
-                    visible: root.chatHiddenCount() === 0
-                    text: "Collapse to recent"
-                    fontSize: Style.space(10)
-                    implicitHeight: Style.space(22)
-                    onClicked: root.chatCollapseRecent()
-                  }
-
-                  Item { Layout.fillWidth: true }
+              Flickable {
+                id: chatFlick
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: width
+                contentHeight: chatCol.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ThemedScrollBar {
+                  policy: ScrollBar.AsNeeded
+                  active: true
+                  anchors.right: parent.right
+                  anchors.rightMargin: -Style.space(4)
                 }
 
-                Repeater {
-                  id: chatRepeater
-                  model: root.chatVisibleMessages()
-                  delegate: Item {
-                  id: msgDelegate
-                  width: chatCol.width
-                implicitHeight: msgCard.implicitHeight + Style.space(4)
+                Column {
+                  id: chatCol
+                  width: chatFlick.width - Style.space(12)
+                  spacing: Style.space(14)
 
-                readonly property bool isUser: modelData.role === "user"
-                readonly property bool isSummary: Boolean(modelData.is_summary || modelData.role === "system")
-                readonly property var blocks: Model.parseBlocks(modelData.content || "")
-                readonly property var attachments: modelData.attachments || []
-                readonly property var actions: modelData.actions || []
-
-                BorderSurface {
-                  id: msgCard
-                  anchors.left: isUser ? undefined : parent.left
-                  anchors.right: isUser ? parent.right : undefined
-                  anchors.leftMargin: isUser ? 0 : Style.space(4)
-                  anchors.rightMargin: isUser ? Style.space(4) : 0
-                  width: isUser ? Math.min(parent.width * 0.88, Math.max(contentCol.implicitWidth + Style.space(24), Style.space(140))) : (parent.width - Style.space(8))
-                  implicitHeight: contentCol.implicitHeight + Style.space(20)
-                  radius: Style.space(10)
-                  color: isSummary ? root.alpha(root.warning, 0.08) : (isUser ? root.alpha(root.accent, 0.12) : root.alpha(root.foreground, 0.04))
-                  borderSpec: Border.controlSpec("normal", isSummary ? root.alpha(root.warning, 0.3) : (isUser ? root.alpha(root.accent, 0.3) : root.alpha(root.foreground, 0.12)), isSummary ? root.warning : root.accent)
-
-                  ColumnLayout {
-                    id: contentCol
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.margins: Style.space(10)
+                  RowLayout {
+                    visible: root.hiddenMessageCount() > 0
+                    width: parent.width
                     spacing: Style.space(6)
-
-                    // Sender Header & Timestamp
-                    RowLayout {
-                      Layout.fillWidth: true
-                      spacing: Style.space(6)
-
-                      Text {
-                        textFormat: Text.PlainText
-                        text: isSummary ? "📌 Context Compacted" : (isUser ? "You" : "Botty 🐼")
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        font.bold: true
-                        color: isSummary ? root.foreground : (isUser ? root.accent : root.foreground)
-                      }
-
-                      Item { Layout.fillWidth: true }
-
-                      Text {
-                        textFormat: Text.PlainText
-                        text: Model.formatTimestamp(modelData.timestamp)
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.space(9)
-                        color: root.muted
-                      }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: root.hiddenMessageCount() + " older messages"
+                      color: root.muted
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
                     }
+                    Button {
+                      text: "Show older"
+                      implicitHeight: Style.space(22)
+                      fontSize: Style.space(10)
+                      onClicked: root.chatWindow += 40
+                    }
+                    Item { Layout.fillWidth: true }
+                  }
 
-                    // Context / Attachment Badge
-                    Repeater {
-                      model: attachments
-                      delegate: BorderSurface {
-                        Layout.fillWidth: true
-                        implicitHeight: attRow.implicitHeight + Style.space(8)
-                        radius: Style.space(4)
-                        color: root.alpha(root.accent, 0.1)
-                        borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.25), root.accent)
+                  Repeater {
+                    model: root.chatVisibleMessages()
+                    delegate: Item {
+                      id: msgDelegate
+                      readonly property bool isUser: modelData.role === "user"
+                      readonly property string bodyText: isUser
+                        ? String(modelData.content || "")
+                        : Model.stripReasoning(String(modelData.content || ""))
+                      readonly property real maxBubbleWidth: chatCol.width * 0.78
+                      readonly property real bubbleWidth: Math.min(maxBubbleWidth,
+                        Math.max(Style.space(56), Math.ceil(measureText.implicitWidth) + Style.space(24)))
+                      width: chatCol.width
+                      height: msgCol.implicitHeight + (approvalCard.visible ? approvalCard.height + Style.space(4) : 0)
+
+                      // Natural single-line width hint for the user bubble only;
+                      // assistant turns stay flat and full-width for readable prose.
+                      Text {
+                        id: measureText
+                        visible: false
+                        text: msgDelegate.bodyText.length > 600
+                          ? msgDelegate.bodyText.slice(0, 600)
+                          : msgDelegate.bodyText
+                        textFormat: Text.PlainText
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.body
+                        wrapMode: Text.NoWrap
+                      }
+
+                      Column {
+                        id: msgCol
+                        width: parent.width
+                        spacing: Style.space(4)
 
                         RowLayout {
-                          id: attRow
-                          anchors.left: parent.left
-                          anchors.right: parent.right
-                          anchors.top: parent.top
-                          anchors.margins: Style.space(4)
+                          width: parent.width
                           spacing: Style.space(6)
 
+                          Item { visible: msgDelegate.isUser; Layout.fillWidth: true }
                           Text {
                             textFormat: Text.PlainText
-                            text: {
-                              if (modelData.type === "situation") return "󰘦"
-                              if (modelData.is_screen_capture) return "󰄀"
-                              return modelData.icon || "󰈔"
-                            }
-                            color: root.accent
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.font.caption
-                          }
-
-                          Text {
-                            text: {
-                              if (modelData.type === "situation") {
-                                var appName = modelData.app_name || "Desktop"
-                                var cwdStr = modelData.cwd ? (" • " + modelData.cwd.replace(/^\/home\/[^/]+/, "~")) : ""
-                                var gitStr = modelData.git_branch ? (" (" + modelData.git_branch + ")") : ""
-                                return "Situation Context: " + appName + cwdStr + gitStr
-                              }
-                              if (modelData.is_screen_capture) {
-                                var app = modelData.app_name || "Active Window"
-                                var title = modelData.window_title ? (" — " + modelData.window_title) : ""
-                                return "Screenshot Context: " + app + title
-                              }
-                              var size = modelData.size_str ? (" (" + modelData.size_str + ")") : ""
-                              return "Attached: " + (modelData.filename || "file") + size
-                            }
-                            textFormat: Text.PlainText
+                            text: msgDelegate.isUser ? "You" : "Botty"
+                            color: root.alpha(root.foreground, 0.72)
                             font.family: root.fontFamily
                             font.pixelSize: Style.space(10)
                             font.bold: true
-                            color: root.accent
-                            elide: Text.ElideRight
-                            Layout.fillWidth: true
                           }
-                        }
-                      }
-                    }
-
-                    // Rendered Content Blocks (Selectable with Mouse)
-                    Repeater {
-                      model: blocks
-                      delegate: Item {
-                        Layout.fillWidth: true
-                        implicitHeight: modelData.type === "code" ? codeCard.implicitHeight : (textBlock.implicitHeight + Style.space(2))
-
-                        TextEdit {
-                          id: textBlock
-                          visible: modelData.type !== "code"
-                          width: parent.width
-                          text: modelData.text || ""
-                          // Agent output is attacker-influenced. Rendering it as
-                          // plain text means no markdown/HTML is parsed at all:
-                          // no remote images, no link handlers, no spoofed chrome.
-                          // Formatting niceties (bold, clickable links) are the
-                          // price; code blocks are split out earlier by
-                          // Model.parseBlocks and rendered in their own card.
-                          textFormat: TextEdit.PlainText
-                          wrapMode: TextEdit.Wrap
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.body
-                          color: root.foreground
-                          readOnly: true
-                          selectByMouse: true
-                          mouseSelectionMode: TextEdit.SelectCharacters
-                          cursorVisible: false
-                          // never grab the keyboard while the chat view is hidden
-                          activeFocusOnPress: root.opened && root.currentView === "chat"
-                          selectionColor: root.alpha(root.accent, 0.4)
-                          selectedTextColor: root.foreground
-                          Keys.onPressed: function(event) {
-                            if (event.matches(StandardKey.Copy) || ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_C)) {
-                              if (selectedText.length > 0) {
-                                copy()
-                                root.copyText(selectedText)
-                                event.accepted = true
-                                return
-                              }
-                            }
-                            if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
-                              if (typeof moveCursorSelection === "function") moveCursorSelection(0)
-                              else select(0, cursorPosition)
-                              event.accepted = true
-                              return
-                            }
-                            if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
-                              if (typeof moveCursorSelection === "function") moveCursorSelection(text.length)
-                              else select(cursorPosition, text.length)
-                              event.accepted = true
-                              return
-                            }
-                            if (event.key === Qt.Key_Escape) {
-                              root.close()
-                              event.accepted = true
-                              return
-                            }
-                            if (event.text && event.text.length > 0 && !event.modifiers && promptInput
-                                && root.opened && root.currentView === "chat") {
-                              root.focusPrompt()
-                              promptInput.text = promptInput.text + event.text
-                              event.accepted = true
-                              return
-                            }
+                          Text {
+                            textFormat: Text.PlainText
+                            text: Model.formatTime(modelData.timestamp || 0)
+                            color: root.alpha(root.foreground, 0.58)
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.space(9)
                           }
-
-                          MouseArea {
-                            anchors.fill: parent
-                            acceptedButtons: Qt.RightButton
-                            cursorShape: Qt.IBeamCursor
-                            onClicked: function(mouse) {
-                              if (mouse.button === Qt.RightButton) {
-                                if (textBlock.selectedText && textBlock.selectedText.length > 0) {
-                                  textBlock.copy()
-                                  root.copyText(textBlock.selectedText)
-                                } else {
-                                  root.copyText(textBlock.text)
-                                }
-                              }
-                            }
+                          Item { visible: !msgDelegate.isUser; Layout.fillWidth: true }
+                          Button {
+                            visible: !msgDelegate.isUser && msgDelegate.bodyText.length > 0
+                            iconText: "󰆏"
+                            tooltipText: "Copy answer"
+                            implicitWidth: Style.space(22)
+                            implicitHeight: Style.space(22)
+                            fontSize: Style.space(9)
+                            onClicked: root.copyText(msgDelegate.bodyText)
                           }
                         }
 
-                        BorderSurface {
-                          id: codeCard
-                          visible: modelData.type === "code"
+                        // User turn: right-aligned tinted bubble, width fitted to content.
+                        Item {
+                          visible: msgDelegate.isUser && msgDelegate.bodyText.length > 0
                           width: parent.width
-                          implicitHeight: codeCol.implicitHeight + Style.space(16)
-                          radius: Style.space(6)
-                          color: root.alpha(root.foreground, 0.08)
-                          borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.25), root.accent)
+                          height: visible ? userBubble.implicitHeight : 0
 
-                          ColumnLayout {
-                            id: codeCol
-                            anchors.left: parent.left
+                          BorderSurface {
+                            id: userBubble
                             anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.margins: Style.space(8)
-                            spacing: Style.space(4)
-
-                            RowLayout {
-                              Layout.fillWidth: true
-                              Text {
-                                textFormat: Text.PlainText
-                                text: (modelData.language || "CODE").toUpperCase()
-                                font.family: "JetBrainsMono Nerd Font"
-                                font.pixelSize: Style.space(9)
-                                font.bold: true
-                                color: root.accent
-                              }
-                              Item { Layout.fillWidth: true }
-                              Button {
-                                iconText: "󰆏"
-                                text: "Copy"
-                                fontSize: Style.space(10)
-                                implicitHeight: Style.space(22)
-                                onClicked: root.copyText(modelData.code)
-                              }
-                            }
-
+                            width: msgDelegate.bubbleWidth
+                            radius: Style.space(12)
+                            color: root.alpha(root.accent, 0.14)
+                            implicitHeight: userEdit.implicitHeight + Style.space(18)
+                            height: implicitHeight
                             TextEdit {
-                              id: codeBlock
-                              text: modelData.code || ""
+                              id: userEdit
+                              x: Style.space(12)
+                              y: Style.space(9)
+                              width: parent.width - Style.space(24)
+                              height: implicitHeight
+                              text: msgDelegate.bodyText
                               textFormat: TextEdit.PlainText
-                              font.family: "JetBrainsMono Nerd Font"
-                              font.pixelSize: Style.space(11)
-                              color: root.foreground
                               wrapMode: TextEdit.Wrap
-                              Layout.fillWidth: true
                               readOnly: true
                               selectByMouse: true
                               mouseSelectionMode: TextEdit.SelectCharacters
                               cursorVisible: false
-                              // never grab the keyboard while the chat view is hidden
-                              activeFocusOnPress: root.opened && root.currentView === "chat"
+                              activeFocusOnPress: false
+                              color: root.foreground
+                              font.family: root.fontFamily
+                              font.pixelSize: Style.font.body
                               selectionColor: root.alpha(root.accent, 0.4)
                               selectedTextColor: root.foreground
-
-                              Keys.onPressed: function(event) {
-                                if (event.matches(StandardKey.Copy) || ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_C)) {
-                                  if (selectedText.length > 0) {
-                                    copy()
-                                    root.copyText(selectedText)
-                                    event.accepted = true
-                                    return
-                                  }
-                                }
-                                if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
-                                  if (typeof moveCursorSelection === "function") moveCursorSelection(0)
-                                  else select(0, cursorPosition)
-                                  event.accepted = true
-                                  return
-                                }
-                                if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
-                                  if (typeof moveCursorSelection === "function") moveCursorSelection(text.length)
-                                  else select(cursorPosition, text.length)
-                                  event.accepted = true
-                                  return
-                                }
-                                if (event.key === Qt.Key_Escape) {
-                                  root.close()
-                                  event.accepted = true
-                                  return
-                                }
-                                if (event.text && event.text.length > 0 && !event.modifiers && promptInput
-                                    && root.opened && root.currentView === "chat") {
-                                  root.focusPrompt()
-                                  promptInput.text = promptInput.text + event.text
-                                  event.accepted = true
-                                  return
-                                }
-                              }
-
-                              MouseArea {
-                                anchors.fill: parent
-                                acceptedButtons: Qt.RightButton
-                                cursorShape: Qt.IBeamCursor
-                                onClicked: function(mouse) {
-                                  if (mouse.button === Qt.RightButton) {
-                                    if (codeBlock.selectedText && codeBlock.selectedText.length > 0) {
-                                      codeBlock.copy()
-                                      root.copyText(codeBlock.selectedText)
-                                    } else {
-                                      root.copyText(codeBlock.text)
-                                    }
-                                  }
-                                }
-                              }
                             }
                           }
                         }
-                      }
-                    }
 
-                    // Fallback Text if blocks is empty or failed to render (Selectable with Mouse)
-                    TextEdit {
-                      id: fallbackTextBlock
-                      visible: blocks.length === 0
-                      text: (modelData.content && modelData.content.trim().length > 0) ? modelData.content : (isUser ? "(empty message)" : "✓ Done.")
-                      textFormat: TextEdit.PlainText
-                      wrapMode: TextEdit.Wrap
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
-                      color: (modelData.content && modelData.content.trim().length > 0) ? root.foreground : root.muted
-                      font.italic: !modelData.content || modelData.content.trim().length === 0
-                      Layout.fillWidth: true
-                      readOnly: true
-                      selectByMouse: true
-                      mouseSelectionMode: TextEdit.SelectCharacters
-                      cursorVisible: false
-                      // never grab the keyboard while the chat view is hidden
-                      activeFocusOnPress: root.opened && root.currentView === "chat"
-                      selectionColor: root.alpha(root.accent, 0.4)
-                      selectedTextColor: root.foreground
-
-                      Keys.onPressed: function(event) {
-                        if (event.matches(StandardKey.Copy) || ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_C)) {
-                          if (selectedText.length > 0) {
-                            copy()
-                            root.copyText(selectedText)
-                            event.accepted = true
-                            return
-                          }
-                        }
-                        if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
-                          if (typeof moveCursorSelection === "function") moveCursorSelection(0)
-                          else select(0, cursorPosition)
-                          event.accepted = true
-                          return
-                        }
-                        if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
-                          if (typeof moveCursorSelection === "function") moveCursorSelection(text.length)
-                          else select(cursorPosition, text.length)
-                          event.accepted = true
-                          return
-                        }
-                        if (event.key === Qt.Key_Escape) {
-                          root.close()
-                          event.accepted = true
-                          return
-                        }
-                        if (event.text && event.text.length > 0 && !event.modifiers && promptInput
-                            && root.opened && root.currentView === "chat") {
-                          root.focusPrompt()
-                          promptInput.text = promptInput.text + event.text
-                          event.accepted = true
-                          return
+                        // Assistant turn: left-aligned flat prose, no card chrome.
+                        TextEdit {
+                          id: answerEdit
+                          visible: !msgDelegate.isUser && msgDelegate.bodyText.length > 0
+                          width: parent.width
+                          height: implicitHeight
+                          text: msgDelegate.bodyText
+                          textFormat: TextEdit.PlainText
+                          wrapMode: TextEdit.Wrap
+                          readOnly: true
+                          selectByMouse: true
+                          mouseSelectionMode: TextEdit.SelectCharacters
+                          cursorVisible: false
+                          activeFocusOnPress: false
+                          color: root.foreground
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.body
+                          selectionColor: root.alpha(root.accent, 0.4)
+                          selectedTextColor: root.foreground
                         }
                       }
 
-                      MouseArea {
-                        anchors.fill: parent
-                        acceptedButtons: Qt.RightButton
-                        cursorShape: Qt.IBeamCursor
-                        onClicked: function(mouse) {
-                          if (mouse.button === Qt.RightButton) {
-                            if (fallbackTextBlock.selectedText && fallbackTextBlock.selectedText.length > 0) {
-                              fallbackTextBlock.copy()
-                              root.copyText(fallbackTextBlock.selectedText)
-                            } else {
-                              root.copyText(fallbackTextBlock.text)
-                            }
-                          }
-                        }
-                      }
-                    }
+                      // Sandbox approval card
+                      BorderSurface {
+                        id: approvalCard
+                        visible: modelData.sandbox_request === true
+                        y: msgCol.implicitHeight + Style.space(4)
+                        width: Math.min(msgDelegate.width, Style.space(460))
+                        radius: Style.space(10)
+                        color: root.alpha(root.warning, 0.08)
+                        borderSpec: Border.controlSpec("normal", root.warning, root.accent)
+                        implicitHeight: approvalCol.implicitHeight + Style.space(16)
+                        height: implicitHeight
 
-                    // Action Receipts
-                    Repeater {
-                      model: actions
-                      delegate: BorderSurface {
-                        Layout.fillWidth: true
-                        implicitHeight: actRow.implicitHeight + Style.space(8)
-                        radius: Style.space(4)
-                        color: root.alpha(root.accent, 0.08)
-                        borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.2), root.accent)
-
-                        RowLayout {
-                          id: actRow
+                        ColumnLayout {
+                          id: approvalCol
                           anchors.left: parent.left
                           anchors.right: parent.right
                           anchors.top: parent.top
-                          anchors.margins: Style.space(4)
-                          spacing: Style.space(6)
+                          anchors.margins: Style.space(8)
+                          spacing: Style.space(5)
 
                           Text {
                             textFormat: Text.PlainText
-                            text: "󰄬"
-                            color: root.accent
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.font.caption
-                          }
-
-                          Text {
-                            text: modelData.text || "Action executed"
-                            textFormat: Text.PlainText
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.space(10)
-                            color: root.dim
-                            Layout.fillWidth: true
-                            elide: Text.ElideRight
-                          }
-                        }
-                      }
-                    }
-
-                    // Sandbox Permission Request Card
-                    BorderSurface {
-                      id: permCard
-                      // Only a REAL flag mints an approval card. The heuristic
-                      // fallback rendered one from model prose, so an injected
-                      // answer could conjure a security-looking control.
-                      visible: !isUser && modelData.sandbox_request === true
-                      width: parent.width
-                      Layout.fillWidth: true
-                      implicitHeight: permCol.implicitHeight + Style.space(16)
-                      radius: Style.space(6)
-                      color: root.alpha(root.warning, 0.14)
-                      borderSpec: Border.controlSpec("normal", root.alpha(root.warning, 0.55), root.warning)
-
-                      ColumnLayout {
-                        id: permCol
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.margins: Style.space(8)
-                        spacing: Style.space(6)
-
-                        RowLayout {
-                          Layout.fillWidth: true
-                          spacing: Style.space(8)
-                          Text {
-                            textFormat: Text.PlainText
-                            text: "🔒"
-                            font.pixelSize: Style.space(14)
-                          }
-                          Text {
-                            textFormat: Text.PlainText
-                            text: (modelData.sandbox_mode === true) ? "Sandbox Write Permission Requested"
-                                 : (modelData.sandbox_mode === false) ? "Write Permission Requested"
-                                 : "Permission Requested (older card)"
+                            text: (modelData.sandbox_mode === true)
+                              ? "Sandbox write permission requested"
+                              : (modelData.sandbox_mode === false)
+                                ? "Write permission requested"
+                                : "Permission requested"
+                            color: root.warning
                             font.family: root.fontFamily
                             font.pixelSize: Style.font.body
                             font.bold: true
-                            color: root.warning
                             Layout.fillWidth: true
                           }
-                        }
-
-                        // The exact text the approved run receives, printed verbatim:
-                        // the scope is normalised by the backend, so a numbered or
-                        // oddly formatted proposal cannot differ from what executes.
-                        Text {
-                          visible: !!modelData.sandbox_scope
-                          text: modelData.sandbox_scope || ""
-                          textFormat: Text.PlainText
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.space(10)
-                          color: root.foreground
-                          wrapMode: Text.Wrap
-                          Layout.fillWidth: true
-                          Layout.topMargin: Style.space(2)
-                          leftPadding: Style.space(6)
-                          rightPadding: Style.space(6)
-                          topPadding: Style.space(4)
-                          bottomPadding: Style.space(4)
-                        }
-
-                        Text {
-                          text: ((modelData.sandbox_mode === true)
-                            ? "Writes are technically blocked while Sandbox Mode is active. "
-                            : (modelData.sandbox_mode === false)
-                              ? "Sandbox Mode is off, so the engine's own gate is what refused this write. "
-                              : "This card does not record which sandbox mode was in force. ")
-                            + "Approving starts ONE unrestricted run: the engine's command approval gate is "
-                            + "off for it, so it is scoped by this prompt alone (the proposed actions, with the "
-                            + "rest of the conversation left out). Verify every listed path and command yourself."
-                          textFormat: Text.PlainText
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.space(10)
-                          color: root.foreground
-                          wrapMode: Text.Wrap
-                          Layout.fillWidth: true
-                        }
-
-                        RowLayout {
-                          Layout.fillWidth: true
-                          spacing: Style.space(8)
-                          Layout.topMargin: Style.space(2)
-
                           Text {
+                            visible: !!modelData.sandbox_scope
+                            text: modelData.sandbox_scope || ""
                             textFormat: Text.PlainText
-                            text: !modelData.sandbox_scope
-                                  ? "This card was made by an older Botty and does not record the text it would run. Re-run the task sandboxed for a fresh card."
-                                  : (typeof modelData.sandbox_minted_at !== "number"
-                                     || modelData.sandbox_minted_at <= 0)
-                                    ? "This card does not record when it was made, so Botty cannot show it is fresh. Re-run the task sandboxed for a fresh card."
-                                    : (modelData.sandbox_minted_at > root.nowTick / 1000 + 60)
-                                      ? "This card records a time in the future, so Botty cannot verify it. Re-run the task sandboxed for a fresh card."
-                                      : "This card is older than 30 minutes, so Botty will not run it. Re-run the task sandboxed for a fresh card."
-                            visible: !!modelData.sandbox_token && !modelData.sandbox_approved_at
-                                     && !modelData.sandbox_denied_at && !root.cardIsApprovable(modelData)
                             wrapMode: Text.Wrap
-                            Layout.fillWidth: true
+                            color: root.foreground
                             font.family: root.fontFamily
                             font.pixelSize: Style.space(10)
-                            color: root.warning
+                            Layout.fillWidth: true
                           }
-
-                          Button {
-                            iconText: "󰄬"
-                            text: (modelData.sandbox_mode === true) ? "Approve & Bypass Sandbox" : "Approve & Run Once"
-                            selected: true
-                            implicitHeight: Style.space(32)
-                            fontSize: Style.space(10)
-                            // A consumed card must not offer Approve again: the
-                            // backend refuses it, so the button would lie.
-                            // A card older than the backend's 30-minute limit is
-                            // refused on click: do not offer the button.
-                            visible: root.cardIsApprovable(modelData)
-                            enabled: !root.isProcessing
-                            onClicked: {
-                              root.approveSandboxBypass(
-                                    modelData.sandbox_request === true ? modelData.id : "")
-                            }
-                          }
-
                           Text {
-                            visible: !!modelData.sandbox_denied_at
+                            text: ((modelData.sandbox_mode === true)
+                              ? "Writes are blocked while Sandbox Mode is active. "
+                              : (modelData.sandbox_mode === false)
+                                ? "Sandbox Mode is off; the engine's own gate refused this write. "
+                                : "This card does not record which sandbox mode was in force. ")
+                              + "Approving starts ONE unrestricted run scoped only by the proposal above. Verify every path and command yourself."
                             textFormat: Text.PlainText
-                            text: "Proposal denied — it cannot be approved any more. Re-run the task sandboxed for a fresh card."
+                            wrapMode: Text.Wrap
+                            color: root.foreground
                             font.family: root.fontFamily
                             font.pixelSize: Style.space(10)
-                            color: root.dim
                             Layout.fillWidth: true
-                            wrapMode: Text.Wrap
                           }
-
-                          Text {
-                            visible: !modelData.sandbox_token
-                            textFormat: Text.PlainText
-                            text: "This card was made by an older Botty and carries no approval token: re-run the task sandboxed to get one you can approve."
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.space(10)
-                            color: root.dim
-                            Layout.fillWidth: true
-                            wrapMode: Text.Wrap
-                          }
-
-                          Text {
-                            visible: !!modelData.sandbox_approved_at
-                            textFormat: Text.PlainText
-                            text: "Approval already used — re-run the task for a fresh card."
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.space(10)
-                            color: root.dim
-                            Layout.fillWidth: true
-                            wrapMode: Text.Wrap
-                          }
-
-                          Button {
-                            iconText: "󰅖"
-                            text: (modelData.sandbox_mode === true) ? "Deny (Keep Sandboxed)" : "Deny"
-                            implicitHeight: Style.space(32)
-                            fontSize: Style.space(10)
-                            visible: !modelData.sandbox_approved_at && !modelData.sandbox_denied_at
-                        enabled: !root.isProcessing
-                            onClicked: {
-                              // The refusal must RETIRE the card: a deny that only
-                              // sends a chat message left the proposal executable
-                              // on a later click.
-                              root.keepDraftOnSend = true
-                              root.sendQuery((modelData.sandbox_mode === true)
-                                               ? "Do not execute these changes. Keep the environment sandboxed."
-                                               : "Do not execute these changes.",
-                                             "", false, false, false, "", modelData.id)
-                            }
-                          }
-                        }
-                      }
-                    }
-
-                    RowLayout {
-                      visible: !isUser
-                      Layout.fillWidth: true
-                      spacing: Style.space(4)
-                      Layout.topMargin: Style.space(2)
-
-                      Item { Layout.fillWidth: true }
-
-                      Button {
-                        iconText: "󰆏"
-                        text: "Copy"
-                        fontSize: Style.space(10)
-                        implicitHeight: Style.space(22)
-                        onClicked: root.copyText(modelData.content)
-                      }
-                    }
-                  }
-                }
-                }
-              }
-            }
-            }
-
-            // Floating scroll to bottom button
-            BorderSurface {
-              id: scrollToBottomBtn
-              visible: chatRepeater.count > 0 && !chatFlick.atYEnd
-              anchors.right: parent.right
-              anchors.bottom: parent.bottom
-              anchors.margins: Style.space(12)
-              width: Style.space(32)
-              height: Style.space(32)
-              radius: width / 2
-              color: scrollBottomMouse.containsMouse ? root.accent : root.alpha(root.foreground, 0.22)
-              borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.4), root.accent)
-              z: 10
-
-              Text {
-                textFormat: Text.PlainText
-                anchors.centerIn: parent
-                text: "󰁅"
-                font.family: root.fontFamily
-                font.pixelSize: Style.space(14)
-                font.bold: true
-                color: scrollBottomMouse.containsMouse ? Commons.Color.background : root.foreground
-              }
-
-              MouseArea {
-                id: scrollBottomMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                  root.scrollChatToEnd()
-                  root.focusPrompt()
-                }
-              }
-            }
-          }
-
-          // Active Thinking Indicator Card
-          BorderSurface {
-            id: thinkingCard
-            visible: root.rawStatus.state === "working"
-            Layout.fillWidth: true
-            implicitHeight: thinkRow.implicitHeight + Style.space(16)
-            radius: Style.space(8)
-            color: root.alpha(root.accent, 0.1)
-            borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.3), root.accent)
-
-            RowLayout {
-              id: thinkRow
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.top: parent.top
-              anchors.margins: Style.space(8)
-              spacing: Style.space(10)
-
-              Text {
-                textFormat: Text.PlainText
-                text: "󰑐"
-                font.family: root.fontFamily
-                font.pixelSize: Style.space(16)
-                color: root.accent
-                opacity: root.pulseOpacity
-              }
-
-              Text {
-                textFormat: Text.PlainText
-                text: "Botty is processing your request…"
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-                color: root.foreground
-                Layout.fillWidth: true
-              }
-            }
-          }
-
-          // Pinned Pending Sandbox Permission Banner
-          BorderSurface {
-            id: pendingPermissionBanner
-            // Driven by the card scan, like the bar badge and the dot: keying it on
-            // "the last message" hid the banner as soon as any row landed after the
-            // card, while the bar still said APPROVE.
-            visible: !root.isProcessing && root.pendingPermissionCard !== null
-            Layout.fillWidth: true
-            implicitHeight: permBannerCol.implicitHeight + Style.space(16)
-            radius: Style.space(8)
-            color: root.alpha(root.warning, 0.16)
-            borderSpec: Border.controlSpec("normal", root.alpha(root.warning, 0.6), root.warning)
-
-            ColumnLayout {
-              id: permBannerCol
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.top: parent.top
-              anchors.margins: Style.space(8)
-              spacing: Style.space(6)
-
-              RowLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(8)
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: "🔒"
-                  font.pixelSize: Style.space(16)
-                }
-
-                ColumnLayout {
-                  Layout.fillWidth: true
-                  spacing: Style.space(2)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: {
-                      var card = root.pendingPermissionCard
-                      var mode = card && card.sandbox_mode === true
-                      return mode ? "Permission Required for Sandbox Bypass"
-                                  : "Permission Required for a Write"
-                    }
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    font.bold: true
-                    color: root.warning
-                    wrapMode: Text.Wrap
-                    Layout.fillWidth: true
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                    Layout.fillWidth: true
-                    text: {
-                      var card = root.pendingPermissionCard
-                      var mode = card && card.sandbox_mode === true
-                      // Same wording as the card: an approval is ONE unrestricted
-                      // run scoped by the proposal, not a contained one.
-                      return mode
-                        ? "Botty halted file/system writes. Choose an action below. Verify every proposed path and command before approving."
-                        : "The agent asked for a write it could not perform. Approving starts ONE unrestricted run (the engine's command gate is off for it), scoped by this proposal alone; verify every path and command first."
-                    }
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.space(10)
-                    color: root.foreground
-                  }
-
-                  // A banner without the proposal is a blind approval surface: print
-                  // the last line of the exact text that will run.
-                  Text {
-                    textFormat: Text.PlainText
-                    // The WHOLE scope: one elided line let the payload hide behind a
-                    // harmless last bullet, next to a button that runs all of it.
-                    text: {
-                      var card = root.pendingPermissionCard
-                      if (!card || !card.sandbox_scope) return ""
-                      var all = String(card.sandbox_scope).split("\n")
-                      if (all.length <= 8) return all.join("\n")
-                      // Never look complete while it is not: the button runs ALL of it.
-                      return all.slice(0, 8).join("\n")
-                             + "\n… +" + (all.length - 8) + " more line(s) — full text on the card"
-                    }
-                    visible: text !== ""
-                    wrapMode: Text.Wrap
-                    Layout.fillWidth: true
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.space(10)
-                    color: root.foreground
-                    opacity: 0.85
-                  }
-                }
-              }
-
-              RowLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(8)
-                Layout.topMargin: Style.space(2)
-
-                Button {
-                  iconText: "󰄬"
-                  text: (root.pendingPermissionCard && root.pendingPermissionCard.sandbox_mode === true)
-                        ? "Approve & Run (Bypass)" : "Approve & Run Once"
-                  selected: true
-                  implicitHeight: Style.space(32)
-                  fontSize: Style.space(10)
-                  visible: root.pendingPermissionId !== ""
-                  onClicked: {
-                    root.approveSandboxBypass(root.pendingPermissionId)
-                  }
-                }
-
-                Text {
-                  visible: root.pendingPermissionId === ""
-                  text: "No approval id on this card — re-run the task to get a fresh proposal."
-                  textFormat: Text.PlainText
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.space(10)
-                  color: root.dim
-                  Layout.fillWidth: true
-                  wrapMode: Text.Wrap
-                }
-
-                Button {
-                  iconText: "󰅖"
-                  text: (root.pendingPermissionCard && root.pendingPermissionCard.sandbox_mode === true)
-                        ? "Deny (Keep Sandboxed)" : "Deny"
-                  // Without an id there is nothing to retire: the click would send a
-                  // plain sentence and leave the card alive.
-                  visible: root.pendingPermissionId !== ""
-                  implicitHeight: Style.space(32)
-                  fontSize: Style.space(10)
-                  onClicked: {
-                    var carded = root.pendingPermissionCard
-                    root.keepDraftOnSend = true
-                    root.sendQuery((carded && carded.sandbox_mode === true)
-                                     ? "Do not execute these changes. Keep the environment sandboxed."
-                                     : "Do not execute these changes.", "", false, false, false,
-                                   "", root.lastPendingPermissionId())
-                  }
-                }
-              }
-            }
-          }
-
-          // Active Context Strip (Situation, Files, Documents, Media, Screen)
-          BorderSurface {
-            id: contextStrip
-            visible: root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled
-            Layout.fillWidth: true
-            implicitHeight: ctxRow.implicitHeight + Style.space(12)
-            radius: Style.space(6)
-            color: root.alpha(root.accent, 0.08)
-            borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.3), root.accent)
-
-            RowLayout {
-              id: ctxRow
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.top: parent.top
-              anchors.margins: Style.space(6)
-              spacing: Style.space(8)
-
-              Text {
-                textFormat: Text.PlainText
-                text: {
-                  if (root.situationContextEnabled) return "󰘦"
-                  if (root.screenContextEnabled) return "󰄀"
-                  return root.attachedFileIcon || "󰈔"
-                }
-                color: root.accent
-                font.family: root.fontFamily
-                font.pixelSize: Style.space(16)
-              }
-
-              ColumnLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(2)
-
-                Text {
-                  text: {
-                    if (root.situationContextEnabled) {
-                      var sum = Model.formatSituationSummary(root.situationData)
-                      return sum.title
-                    }
-                    if (root.screenContextEnabled) {
-                      if (root.lastCaptureInfo && root.lastCaptureInfo.active_window) {
-                        var w = root.lastCaptureInfo.active_window
-                        var cls = w.class || "Active Window"
-                        var tit = w.title ? (" — " + w.title) : ""
-                        return cls + tit
-                      }
-                      return "Active Screen Context"
-                    }
-                    return root.attachedFileName || "Attached File"
-                  }
-                  textFormat: Text.PlainText
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
-                  color: root.foreground
-                  elide: Text.ElideRight
-                  Layout.fillWidth: true
-                }
-
-                Text {
-                  text: {
-                    if (root.situationContextEnabled) {
-                      var sum2 = Model.formatSituationSummary(root.situationData)
-                      // The chip shows exactly what Send will hand the model: the
-                      // staged capture when one is bound, a nudge to re-include
-                      // when it is not (HANCORE #16527 — Send never re-reads).
-                      if (root.selectionCapture && String(root.selectionCapture.text || "").length > 0) {
-                        var t = String(root.selectionCapture.text).replace(/\s+/g, " ").trim()
-                        if (t.length > 32) t = t.substring(0, 32) + "…"
-                        return (sum2.subtitle.replace(" • Text selection captured", "")
-                                + " • Selected: \"" + t + "\"")
-                      }
-                      return sum2.subtitle.replace(" • Text selection captured",
-                                                   " • No text staged — include again")
-                    }
-                    if (root.screenContextEnabled && root.lastCaptureInfo && root.lastCaptureInfo.active_window) {
-                      return "Visual Screenshot: " + (root.lastCaptureInfo.active_window.class || "App") + " (Multimodal image)"
-                    }
-                    var s = root.attachedFileSize ? ("Size: " + root.attachedFileSize + " • ") : ""
-                    var p = root.attachedFilePath || ""
-                    if (p.length > 42) p = "…" + p.substring(p.length - 40)
-                    return s + p
-                  }
-                  textFormat: Text.PlainText
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.space(9)
-                  color: root.muted
-                  elide: Text.ElideMiddle
-                  Layout.fillWidth: true
-                }
-              }
-
-              Button {
-                iconText: "󰅖"
-                tooltipText: "Remove context / attachment"
-                implicitWidth: Style.space(32)
-                implicitHeight: Style.space(32)
-                fontSize: Style.space(11)
-                onClicked: {
-                  root.attachedFilePath = ""
-                  root.attachedFileName = ""
-                  root.attachedFileSize = ""
-                  root.attachedFileIsImage = false
-                  root.screenContextEnabled = false
-                  root.situationContextEnabled = false
-                  root.lastCaptureInfo = null
-                  root.situationData = null
-                  root.cancelPendingCaptureRequest()
-                  root.selectionCapture = null
-                }
-              }
-            }
-          }
-
-          // Composer: action toolbar and input in ONE bordered surface.
-          // The actions are not tabs sitting above the field — they are a
-          // toolbar row INSIDE the field's outline, separated by a hairline.
-          // Connection is structural: same surface, same radius, same
-          // width, so nothing can drift or overflow. Chips are icon-only at
-          // rest; hover scales the icon and springs the label out (driven by
-          // MouseArea.containsMouse, the real hover signal); toggled-on
-          // actions fill like any selected kit control.
-          BorderSurface {
-            id: promptInputContainer
-            Layout.fillWidth: true
-            radius: Style.cornerRadius
-            color: Style.controlFill(promptInput.activeFocus, promptInput.hovered, root.foreground, root.accent)
-            borderSpec: Border.controlSpec(promptInput.activeFocus ? "focus" : (promptInput.hovered ? "hover-cursor" : "normal"), root.foreground, root.accent)
-            implicitHeight: composerColumn.implicitHeight
-
-            ColumnLayout {
-              id: composerColumn
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.top: parent.top
-              spacing: 0
-
-              // ── Action toolbar ──────────────────────────────────────────
-              // Labelled pills like the reference composer: icon + label are
-              // always visible. Hover animates only colour and icon scale
-              // (compositor-cheap, never layout) — animating layout sizes in
-              // QML can destabilise a RowLayout and blow the whole composer
-              // apart. Toggles carry the kit's selected fill + accent border.
-              RowLayout {
-                Layout.fillWidth: true
-                Layout.preferredHeight: Style.space(28)
-                Layout.leftMargin: Style.space(6)
-                Layout.rightMargin: Style.space(6)
-                Layout.topMargin: Style.space(2)
-                spacing: Style.space(4)
-
-                // Attach file (+ right-click pastes clipboard image)
-                Rectangle {
-                  id: chipAttach
-                  readonly property bool hovered: chipAttachMouse.containsMouse
-                  Layout.preferredHeight: Style.space(26)
-                  Layout.preferredWidth: implicitWidth
-                  implicitWidth: chipAttachRow.implicitWidth + Style.space(18)
-                  radius: Style.space(6)
-                  color: hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
-                  border.width: 1
-                  border.color: "transparent"
-                  scale: chipAttachMouse.pressed ? 0.97 : 1.0
-                  transformOrigin: Item.Center
-                  Behavior on color { ColorAnimation { duration: 120 } }
-                  Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
-                  opacity: root.isProcessing ? 0.5 : 1.0
-
-                  RowLayout {
-                    id: chipAttachRow
-                    anchors.centerIn: parent
-                    spacing: Style.space(5)
-                    Text {
-                      textFormat: Text.PlainText
-                      text: "󰐕"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(12)
-                      color: chipAttach.hovered ? root.foreground : root.muted
-                      scale: chipAttach.hovered ? 1.12 : 1.0
-                      transformOrigin: Item.Center
-                      Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-                      Behavior on color { ColorAnimation { duration: 120 } }
-                    }
-                    Text {
-                      textFormat: Text.PlainText
-                      text: "Attach"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(10)
-                      color: chipAttach.hovered ? root.foreground : root.muted
-                      Behavior on color { ColorAnimation { duration: 120 } }
-                    }
-                  }
-
-                  MouseArea {
-                    id: chipAttachMouse
-                    anchors.fill: parent
-                    enabled: !root.isProcessing
-                    hoverEnabled: true
-                    acceptedButtons: Qt.LeftButton | Qt.RightButton
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: function(mouse) {
-                      if (mouse.button === Qt.RightButton)
-                        root.attachClipboardImage()
-                      else if (!pickFileProc.running)
-                        pickFileProc.running = true
-                    }
-                  }
-                }
-
-                // Screenshot toggle
-                Rectangle {
-                  id: chipShot
-                  readonly property bool active: root.screenContextEnabled
-                  readonly property bool hovered: chipShotMouse.containsMouse
-                  Layout.preferredHeight: Style.space(26)
-                  Layout.preferredWidth: implicitWidth
-                  implicitWidth: chipShotRow.implicitWidth + Style.space(18)
-                  radius: Style.space(6)
-                  color: active ? Style.selectedFillFor(root.foreground, root.accent)
-                       : (hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
-                  border.width: 1
-                  border.color: active ? root.alpha(root.accent, 0.6) : "transparent"
-                  scale: chipShotMouse.pressed ? 0.97 : 1.0
-                  transformOrigin: Item.Center
-                  Behavior on color { ColorAnimation { duration: 120 } }
-                  Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
-                  opacity: root.isProcessing ? 0.5 : 1.0
-
-                  RowLayout {
-                    id: chipShotRow
-                    anchors.centerIn: parent
-                    spacing: Style.space(5)
-                    Text {
-                      textFormat: Text.PlainText
-                      text: "󰄀"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(12)
-                      color: chipShot.active ? root.accent : (chipShot.hovered ? root.foreground : root.muted)
-                      scale: chipShot.hovered ? 1.12 : 1.0
-                      transformOrigin: Item.Center
-                      Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-                      Behavior on color { ColorAnimation { duration: 120 } }
-                    }
-                    Text {
-                      textFormat: Text.PlainText
-                      text: "Screenshot"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(10)
-                      font.bold: chipShot.active
-                      color: (chipShot.active || chipShot.hovered) ? root.foreground : root.muted
-                      Behavior on color { ColorAnimation { duration: 120 } }
-                    }
-                  }
-
-                  MouseArea {
-                    id: chipShotMouse
-                    anchors.fill: parent
-                    enabled: !root.isProcessing
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                      if (!root.screenContextEnabled) {
-                        root.captureScreenNow()
-                      } else {
-                        root.screenContextEnabled = false
-                        root.attachedFilePath = ""
-                        root.lastCaptureInfo = null
-                      }
-                    }
-                  }
-                }
-
-                // Desktop context toggle
-                Rectangle {
-                  id: chipCtx
-                  readonly property bool active: root.situationContextEnabled
-                  readonly property bool hovered: chipCtxMouse.containsMouse
-                  Layout.preferredHeight: Style.space(26)
-                  Layout.preferredWidth: implicitWidth
-                  implicitWidth: chipCtxRow.implicitWidth + Style.space(18)
-                  radius: Style.space(6)
-                  color: active ? Style.selectedFillFor(root.foreground, root.accent)
-                       : (hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
-                  border.width: 1
-                  border.color: active ? root.alpha(root.accent, 0.6) : "transparent"
-                  scale: chipCtxMouse.pressed ? 0.97 : 1.0
-                  transformOrigin: Item.Center
-                  Behavior on color { ColorAnimation { duration: 120 } }
-                  Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
-                  opacity: root.isProcessing ? 0.5 : 1.0
-
-                  RowLayout {
-                    id: chipCtxRow
-                    anchors.centerIn: parent
-                    spacing: Style.space(5)
-                    Text {
-                      textFormat: Text.PlainText
-                      text: "󰘦"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(12)
-                      color: chipCtx.active ? root.accent : (chipCtx.hovered ? root.foreground : root.muted)
-                      scale: chipCtx.hovered ? 1.12 : 1.0
-                      transformOrigin: Item.Center
-                      Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-                      Behavior on color { ColorAnimation { duration: 120 } }
-                    }
-                    Text {
-                      textFormat: Text.PlainText
-                      text: "Context"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(10)
-                      font.bold: chipCtx.active
-                      color: (chipCtx.active || chipCtx.hovered) ? root.foreground : root.muted
-                      Behavior on color { ColorAnimation { duration: 120 } }
-                    }
-                  }
-
-                  MouseArea {
-                    id: chipCtxMouse
-                    anchors.fill: parent
-                    enabled: !root.isProcessing
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                      if (!root.situationContextEnabled) {
-                        root.fetchSituationContext()
-                      } else {
-                        root.situationContextEnabled = false
-                        root.situationData = null
-                        root.cancelPendingCaptureRequest()
-                        root.selectionCapture = null
-                      }
-                    }
-                  }
-                }
-
-                // Sandbox toggle
-                Rectangle {
-                  id: chipSandbox
-                  readonly property bool active: root.sandboxMode
-                  readonly property bool hovered: chipSandboxMouse.containsMouse
-                  Layout.preferredHeight: Style.space(26)
-                  Layout.preferredWidth: implicitWidth
-                  implicitWidth: chipSandboxRow.implicitWidth + Style.space(18)
-                  radius: Style.space(6)
-                  color: active ? Style.selectedFillFor(root.foreground, root.accent)
-                       : (hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
-                  border.width: 1
-                  border.color: active ? root.alpha(root.accent, 0.6) : "transparent"
-                  scale: chipSandboxMouse.pressed ? 0.97 : 1.0
-                  transformOrigin: Item.Center
-                  Behavior on color { ColorAnimation { duration: 120 } }
-                  Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
-                  opacity: root.isProcessing ? 0.5 : 1.0
-
-                  RowLayout {
-                    id: chipSandboxRow
-                    anchors.centerIn: parent
-                    spacing: Style.space(5)
-                    Text {
-                      textFormat: Text.PlainText
-                      text: root.sandboxMode ? "󰒃" : "󰒄"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(12)
-                      color: chipSandbox.active ? root.accent : (chipSandbox.hovered ? root.foreground : root.muted)
-                      scale: chipSandbox.hovered ? 1.12 : 1.0
-                      transformOrigin: Item.Center
-                      Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-                      Behavior on color { ColorAnimation { duration: 120 } }
-                    }
-                    Text {
-                      textFormat: Text.PlainText
-                      text: "Sandbox"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(10)
-                      font.bold: chipSandbox.active
-                      color: (chipSandbox.active || chipSandbox.hovered) ? root.foreground : root.muted
-                      Behavior on color { ColorAnimation { duration: 120 } }
-                    }
-                  }
-
-                  MouseArea {
-                    id: chipSandboxMouse
-                    anchors.fill: parent
-                    enabled: !root.isProcessing
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.toggleSandboxMode()
-                  }
-                }
-
-                Item { Layout.fillWidth: true }
-              }
-
-              // Hairline separator between toolbar and input line
-              Rectangle {
-                Layout.fillWidth: true
-                Layout.leftMargin: Style.space(8)
-                Layout.rightMargin: Style.space(8)
-                implicitHeight: 1
-                color: root.alpha(root.foreground, 0.12)
-              }
-
-              // ── Input line ──────────────────────────────────────────────
-              RowLayout {
-                Layout.fillWidth: true
-                Layout.preferredHeight: Style.space(34)
-                Layout.leftMargin: Style.space(6)
-                Layout.rightMargin: Style.space(6)
-                spacing: 0
-
-                TextField {
-                  id: promptInput
-                  Layout.fillWidth: true
-                  Layout.preferredHeight: Style.space(34)
-                  Layout.alignment: Qt.AlignVCenter
-                  focus: false
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
-                  color: root.foreground
-                  verticalAlignment: TextInput.AlignVCenter
-                  selectionColor: Style.selectionFillFor(root.foreground, root.accent)
-                  selectedTextColor: root.foreground
-                  placeholderTextColor: Qt.darker(root.foreground, 1.6)
-                  placeholderText: root.isRecordingVoice ? "🎙️ Listening… speak now (click mic to transcribe)" : (root.isProcessing ? "Botty is thinking… (you can type your next prompt)" : "Ask Botty… (Enter to send)")
-                  selectByMouse: true
-                  mouseSelectionMode: TextInput.SelectCharacters
-                  leftPadding: Style.spacing.controlPaddingX
-                  rightPadding: Style.spacing.controlPaddingX
-                  background: null
-
-                  Keys.onReturnPressed: function(event) {
-                    if (!root.isProcessing && (text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
-                      root.sendQuery(text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
-                    }
-                    event.accepted = true
-                  }
-
-                  Keys.onEnterPressed: function(event) {
-                    if (!root.isProcessing && (text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
-                      root.sendQuery(text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
-                    }
-                    event.accepted = true
-                  }
-
-                  Keys.onPressed: function(event) {
-                    // SUPER + SHIFT + UP: select all previous text (cursor to start)
-                    if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
-                      if (typeof moveCursorSelection === "function") {
-                        moveCursorSelection(0)
-                      } else {
-                        select(0, cursorPosition)
-                      }
-                      event.accepted = true
-                      return
-                    }
-
-                    // SUPER + SHIFT + DOWN: select till end of text (cursor to end)
-                    if ((event.modifiers & Qt.MetaModifier) && (event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
-                      if (typeof moveCursorSelection === "function") {
-                        moveCursorSelection(text.length)
-                      } else {
-                        select(cursorPosition, text.length)
-                      }
-                      event.accepted = true
-                      return
-                    }
-
-                    // SUPER + UP (without shift): jump cursor to start
-                    if ((event.modifiers & Qt.MetaModifier) && !(event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Up) {
-                      cursorPosition = 0
-                      deselect()
-                      event.accepted = true
-                      return
-                    }
-
-                    // SUPER + DOWN (without shift): jump cursor to end
-                    if ((event.modifiers & Qt.MetaModifier) && !(event.modifiers & Qt.ShiftModifier) && event.key === Qt.Key_Down) {
-                      cursorPosition = text.length
-                      deselect()
-                      event.accepted = true
-                      return
-                    }
-
-                    // PageUp / PageDown scrolls chat
-                    if (event.key === Qt.Key_PageUp) {
-                      root.scrollChat(-4)
-                      event.accepted = true
-                      return
-                    }
-                    if (event.key === Qt.Key_PageDown) {
-                      root.scrollChat(4)
-                      event.accepted = true
-                      return
-                    }
-
-                    // Ctrl+Up / Ctrl+Down scrolls chat from input
-                    if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Up) {
-                      root.scrollChat(-1)
-                      event.accepted = true
-                      return
-                    }
-                    if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_Down) {
-                      root.scrollChat(1)
-                      event.accepted = true
-                      return
-                    }
-
-                    // Plain Up/Down when input is empty scrolls chat
-                    if (!event.modifiers && promptInput.text.length === 0) {
-                      if (event.key === Qt.Key_Up) {
-                        root.scrollChat(-1)
-                        event.accepted = true
-                        return
-                      }
-                      if (event.key === Qt.Key_Down) {
-                        root.scrollChat(1)
-                        event.accepted = true
-                        return
-                      }
-                    }
-                  }
-                }
-              }
-
-              // ── Footer row: mic left, Send right ────────────────────────
-              RowLayout {
-                Layout.fillWidth: true
-                Layout.preferredHeight: Style.space(32)
-                Layout.leftMargin: Style.space(6)
-                Layout.rightMargin: Style.space(6)
-                Layout.bottomMargin: Style.space(4)
-                spacing: Style.space(6)
-
-                Button {
-                  id: micBtn
-                  enabled: !root.isProcessing
-                  iconText: root.isRecordingVoice ? "󰍬" : "󰍭"
-                  tooltipText: root.isRecordingVoice ? "Stop recording & transcribe" : "Voice Dictation (Click to speak)"
-                  selected: root.isRecordingVoice
-                  opacity: root.isRecordingVoice ? root.voicePulseOpacity : 1.0
-                  implicitHeight: Style.space(28)
-                  implicitWidth: Style.space(28)
-                  onClicked: root.toggleVoiceDictation()
-                }
-
-                Item { Layout.fillWidth: true }
-
-                Button {
-                  id: sendBtn
-                  iconText: "󰒭"
-                  text: "Send"
-                  enabled: !root.isProcessing
-                  selected: true
-                  implicitHeight: Style.space(28)
-                  onClicked: {
-                    if (!root.isProcessing && (promptInput.text.trim().length > 0 || root.attachedFilePath.length > 0 || root.screenContextEnabled || root.situationContextEnabled)) {
-                      root.sendQuery(promptInput.text, root.attachedFilePath, root.screenContextEnabled, root.situationContextEnabled)
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      // ========================================================= VIEW: MEMORIES & SKILLS
-      Item {
-        id: memoriesViewItem
-        visible: root.currentView === "memories"
-        Layout.fillWidth: true
-        Layout.fillHeight: true
-
-        ColumnLayout {
-          anchors.fill: parent
-          spacing: Style.space(10)
-
-          RowLayout {
-            Layout.fillWidth: true
-            spacing: Style.space(8)
-
-            Text {
-              textFormat: Text.PlainText
-              text: "Continuous Learning & Skills"
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.title
-              font.bold: true
-              color: root.foreground
-            }
-
-            Item { Layout.fillWidth: true }
-
-            Button {
-              iconText: "󰑐"
-              text: "Compact Memory"
-              implicitHeight: Style.space(32)
-              onClicked: root.compactMemoryNow()
-            }
-          }
-
-          // ⚠ Untrusted model-derived learning proposals — explicit review required.
-          // Compaction stages distilled memories/skills here; nothing is written to
-          // the live memory/skill stores until the user approves each entry.
-          // Approved proposals are stored in APPROVED_STAGING_DIR (outside Hermes search roots).
-          // User can copy approved content to live sites if desired.
-          Item {
-            visible: root.pendingProposals > 0 || root.approvedProposals > 0
-            Layout.fillWidth: true
-            Layout.preferredHeight: proposalsHeader.implicitHeight + Style.space(8)
-            BorderSurface {
-              id: proposalsHeader
-              anchors.fill: parent
-              radius: Style.space(6)
-              color: root.pendingProposals > 0 ? root.alpha(root.warning, 0.12) : root.alpha(root.accent, 0.12)
-              borderSpec: root.pendingProposals > 0
-                ? Border.controlSpec("normal", root.alpha(root.warning, 0.4), root.warning)
-                : Border.controlSpec("normal", root.alpha(root.accent, 0.4), root.accent)
-              RowLayout {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.margins: Style.space(6)
-                spacing: Style.space(8)
-                Text { text: root.pendingProposals > 0 ? "⚠" : "✅"; textFormat: Text.PlainText; font.pixelSize: Style.space(13); color: root.pendingProposals > 0 ? root.warning : root.accent }
-                Text {
-                  textFormat: Text.PlainText
-                  text: {
-                    var parts = []
-                    if (root.pendingProposals > 0) parts.push("Pending: " + root.pendingProposals)
-                    if (root.approvedProposals > 0) parts.push("Approved: " + root.approvedProposals)
-                    return "Learning Proposals (" + parts.join(", ") + ")"
-                  }
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
-                  color: root.pendingProposals > 0 ? root.warning : root.accent
-                  Layout.fillWidth: true
-                }
-                Text {
-                  textFormat: Text.PlainText
-                  text: root.pendingProposals > 0 ? "AI-generated — verify before approving" : "Approved — inert, copy to install"
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.space(9)
-                  color: root.dim
-                }
-              }
-            }
-          }
-
-         ScrollView {
-            visible: root.pendingProposals > 0 || root.approvedProposals > 0
-            ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
-            Layout.fillWidth: true
-            implicitHeight: Math.min((root.pendingProposals + root.approvedProposals) * Style.space(64) + Style.space(8), Style.space(220))
-            clip: true
-            ListView {
-              id: proposalsList
-              model: root.proposalsData
-              spacing: Style.space(4)
-              delegate: Item {
-                visible: modelData.status === "pending" || modelData.status === "approved"
-                width: proposalsList.width
-                implicitHeight: propCard.implicitHeight + Style.space(2)
-                BorderSurface {
-                  id: propCard
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  implicitHeight: propCol.implicitHeight + Style.space(10)
-                  radius: Style.space(6)
-                  color: root.alpha(root.foreground, 0.05)
-                  borderSpec: modelData.status === "approved"
-                    ? Border.controlSpec("normal", root.alpha(root.accent, 0.35), root.accent)
-                    : Border.controlSpec("normal", root.alpha(root.warning, 0.35), root.warning)
-                  ColumnLayout {
-                    id: propCol
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.margins: Style.space(6)
-                    spacing: Style.space(4)
-                    Text {
-                      text: {
-                        if (modelData.status === "approved") {
-                          if (modelData.kind === "skill") return "✅ Approved Skill: " + (modelData.name || "")
-                          return (modelData.is_user_fact ? "✅ Approved Memory (user): " : "✅ Approved Memory: ")
-                        }
-                        if (modelData.kind === "skill") return "󰘦 Proposed Skill: " + (modelData.name || "")
-                        return (modelData.is_user_fact ? "󰋚 Proposed Memory (user): " : "🐼 Proposed Memory: ")
-                      }
-                      textFormat: Text.PlainText
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(10)
-                      font.bold: true
-                      color: modelData.status === "approved" ? root.accent : root.warning
-                      Layout.fillWidth: true
-                      elide: Text.ElideRight
-                    }
-                    Text {
-                      // Proposals are UNTRUSTED model output: plain text only, never
-                      // MarkdownText/RichText (display-time injection vector).
-                      text: modelData.kind === "skill"
-                            ? (modelData.description || "")
-                            : (modelData.text || "")
-                      textFormat: Text.PlainText
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(10)
-                      color: root.foreground
-                      wrapMode: Text.Wrap
-                      Layout.fillWidth: true
-                      maximumLineCount: 2
-                      elide: Text.ElideRight
-                    }
-                    RowLayout {
-                      Layout.fillWidth: true
-                      spacing: Style.space(6)
-                      Item { Layout.fillWidth: true }
-                      Button {
-                        visible: modelData.status === "pending"
-                        iconText: "󰅖"
-                        text: "Reject"
-                        implicitHeight: Style.space(24)
-                        fontSize: Style.space(9)
-                        onClicked: root.reviewProposal(modelData.id, false)
-                      }
-                      Button {
-                        visible: modelData.status === "pending"
-                        iconText: "󰄬"
-                        text: "Approve"
-                        selected: true
-                        implicitHeight: Style.space(24)
-                        fontSize: Style.space(9)
-                        onClicked: root.reviewProposal(modelData.id, true)
-                      }
-                      Text {
-                        textFormat: Text.PlainText
-                        visible: modelData.status === "approved"
-                        text: "Saved to staging (outside Hermes)"
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.space(8)
-                        color: root.foreground
-                      }
-                      Button {
-                        visible: modelData.status === "approved"
-                        iconText: "󰆏"
-                        text: "Copy"
-                        implicitHeight: Style.space(24)
-                        fontSize: Style.space(9)
-                        onClicked: {
-                          var content = modelData.kind === "skill"
-                                ? (modelData.description + "\n\n" + (modelData.instructions || ""))
-                                : (modelData.text || "");
-                          root.copyText(content);
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          // Local Security & Encryption Status Card
-          BorderSurface {
-            Layout.fillWidth: true
-            implicitHeight: secRow.implicitHeight + Style.space(12)
-            radius: Style.space(6)
-            color: root.alpha(root.accent, 0.08)
-            borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.25), root.accent)
-
-            RowLayout {
-              id: secRow
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.top: parent.top
-              anchors.margins: Style.space(7)
-              spacing: Style.space(8)
-
-              Text {
-                textFormat: Text.PlainText
-                text: "🔒"
-                font.pixelSize: Style.space(14)
-              }
-
-              ColumnLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(1)
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: "Memory Vault (Obfuscation-Grade Backup)"
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
-                  color: root.accent
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: "AES-256 backup copy • Real protection: POSIX 0600/0700 owner-only permissions • Sources remain plaintext on disk"
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.space(10)
-                  color: root.dim
-                  wrapMode: Text.Wrap
-                  Layout.fillWidth: true
-                }
-              }
-            }
-          }
-
-          // New Memory Input — instantiated only while the Memories view is
-          // current, so a hidden view holds no native text input that the shell
-          // could hand a Wayland clipboard offer to.
-          Loader {
-            id: newMemLoader
-            Layout.fillWidth: true
-            active: root.opened && root.currentView === "memories"
-            sourceComponent: Component {
-              RowLayout {
-                anchors.fill: parent
-                spacing: Style.space(6)
-                readonly property bool inputActiveFocus: newMemInput.activeFocus
-
-                TextField {
-                  id: newMemInput
-                  implicitHeight: Style.space(32)
-                  Layout.fillWidth: true
-                  placeholderText: "Teach Botty a fact to remember permanently…"
-                  text: root.pendingMemoryText
-                  onTextChanged: root.pendingMemoryText = text
-                  Keys.onPressed: function(event) {
-                    if (event.key === Qt.Key_Escape) {
-                      root.releasePromptFocus()
-                      event.accepted = true
-                    }
-                  }
-                  onAccepted: {
-                    if (text.trim()) {
-                      root.addMemoryNow(text, false)
-                      text = ""
-                    }
-                  }
-                }
-
-                Button {
-                  iconText: "󰄬"
-                  text: "Remember"
-                  implicitHeight: Style.space(32)
-                  selected: true
-                  onClicked: {
-                    if (newMemInput.text.trim()) {
-                      root.addMemoryNow(newMemInput.text, false)
-                      newMemInput.text = ""
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          Text {
-            textFormat: Text.PlainText
-            text: "Stored Long-Term Memories (" + root.memoriesData.length + ")"
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-            color: root.accent
-          }
-
-          ScrollView {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            clip: true
-            ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
-
-            ListView {
-              id: memoriesList
-              model: root.memoriesData
-              spacing: Style.space(6)
-
-              delegate: Item {
-                width: memoriesList.width
-                implicitHeight: memCard.implicitHeight + Style.space(4)
-
-                BorderSurface {
-                  id: memCard
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  implicitHeight: memRow.implicitHeight + Style.space(16)
-                  radius: Style.space(6)
-                  color: root.alpha(root.foreground, 0.04)
-                  borderSpec: Border.controlSpec("normal", root.alpha(root.foreground, 0.1), root.accent)
-
-                  RowLayout {
-                    id: memRow
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.margins: Style.space(8)
-                    spacing: Style.space(8)
-
-                    Text {
-                      textFormat: Text.PlainText
-                      text: modelData.type === "user" ? "󰋚 User" : "🐼 Botty"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(10)
-                      font.bold: true
-                      color: root.accent
-                    }
-
-                    Text {
-                      text: modelData.text || ""
-                      textFormat: Text.PlainText
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
-                      color: root.foreground
-                      wrapMode: Text.Wrap
-                      Layout.fillWidth: true
-                    }
-
-                    Button {
-                      iconText: "󰆏"
-                      tooltipText: "Copy memory"
-                      implicitWidth: Style.space(32)
-                      implicitHeight: Style.space(32)
-                      onClicked: root.copyText(modelData.text)
-                    }
-
-                    Button {
-                      iconText: "󰆴"
-                      tooltipText: "Delete / cancel this memory"
-                      implicitWidth: Style.space(32)
-                      implicitHeight: Style.space(32)
-                      onClicked: root.deleteMemoryNow(modelData.id, modelData.type === "user")
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          Text {
-            textFormat: Text.PlainText
-            text: "Learned Custom Skills (" + root.skillsData.length + ")"
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            font.bold: true
-            color: root.accent
-          }
-
-          ScrollView {
-            Layout.fillWidth: true
-            implicitHeight: Style.space(130)
-            clip: true
-            ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
-
-            ListView {
-              id: skillsList
-              model: root.skillsData
-              spacing: Style.space(4)
-
-              delegate: Item {
-                width: skillsList.width
-                implicitHeight: skillCard.implicitHeight + Style.space(2)
-
-                BorderSurface {
-                  id: skillCard
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  implicitHeight: skillRow.implicitHeight + Style.space(12)
-                  radius: Style.space(6)
-                  color: root.alpha(root.foreground, 0.04)
-                  borderSpec: Border.controlSpec("normal", root.alpha(root.foreground, 0.1), root.accent)
-
-                  RowLayout {
-                    id: skillRow
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.top: parent.top
-                    anchors.margins: Style.space(6)
-                    spacing: Style.space(8)
-
-                    Text {
-                      textFormat: Text.PlainText
-                      text: "󰘦"
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.icon
-                      color: root.accent
-                    }
-
-                    ColumnLayout {
-                      Layout.fillWidth: true
-                      spacing: Style.space(2)
-
-                      Text {
-                        text: modelData.name || ""
-                        textFormat: Text.PlainText
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.body
-                        font.bold: true
-                        color: root.foreground
-                      }
-
-                      Text {
-                        text: modelData.description || ""
-                        textFormat: Text.PlainText
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.space(10)
-                        color: root.dim
-                        elide: Text.ElideRight
-                        Layout.fillWidth: true
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      // ========================================================= VIEW: SETTINGS
-      Item {
-        id: settingsViewItem
-        visible: root.currentView === "settings"
-        Layout.fillWidth: true
-        Layout.fillHeight: true
-
-        property string settingsTab: "models" // "models" | "sandbox" | "notifications"
-
-        readonly property var allEngines: (root.enginesData && root.enginesData.engines) ? root.enginesData.engines : []
-        readonly property var allProviders: (root.modelsCatalog && root.modelsCatalog.providers) ? root.modelsCatalog.providers : []
-        readonly property var currentProviderObj: {
-          for (var i = 0; i < allProviders.length; i++) {
-            if (allProviders[i].id === root.selectedProviderId) return allProviders[i]
-          }
-          return (allProviders.length > 0) ? allProviders[0] : ({ id: "opencode-go", name: "OpenCode Go", models: [] })
-        }
-
-        readonly property var engineOptions: {
-          var out = []
-          for (var i = 0; i < allEngines.length; i++) {
-            out.push({ value: allEngines[i].id, label: allEngines[i].name || allEngines[i].id })
-          }
-          return out
-        }
-
-        readonly property var providerOptions: {
-          var out2 = []
-          for (var j = 0; j < allProviders.length; j++) {
-            out2.push({ value: allProviders[j].id, label: allProviders[j].name || allProviders[j].id })
-          }
-          return out2
-        }
-
-        readonly property var modelOptions: {
-          var list = (currentProviderObj && currentProviderObj.models) ? currentProviderObj.models : []
-          var out3 = []
-          for (var k = 0; k < list.length; k++) {
-            out3.push({ value: list[k].id, label: list[k].name || list[k].id, description: list[k].id })
-          }
-          return out3
-        }
-
-        ColumnLayout {
-          anchors.fill: parent
-          spacing: Style.space(10)
-
-          // Section picker: one menu instead of three tab buttons.
-          Dropdown {
-            id: sectionDropdown
-            Layout.fillWidth: true
-            label: "Section"
-            options: [
-              { value: "models", label: "Engine & Models" },
-              { value: "sandbox", label: "Security & Sandbox" },
-              { value: "notifications", label: "Notifications" }
-            ]
-            foreground: root.foreground
-            accent: root.accent
-            fontFamily: root.fontFamily
-            onChanged: function(v) {
-              settingsViewItem.settingsTab = v
-              // A section switch destroys the focused field if one holds focus;
-              // without this the popup is left with no active-focus item and
-              // Escape/panel keys stop working until the user clicks inside.
-              root.releasePromptFocus()
-            }
-            Binding {
-              target: sectionDropdown
-              property: "value"
-              value: settingsViewItem.settingsTab
-            }
-          }
-
-          // ── TAB: MODELS & ENGINES ──
-          ColumnLayout {
-            visible: settingsViewItem.settingsTab === "models"
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            spacing: Style.space(10)
-
-            Dropdown {
-              id: engineDropdown
-              Layout.fillWidth: true
-              label: "Engine"
-              options: settingsViewItem.engineOptions
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              onChanged: function(v) {
-                root.selectEngine(v)
-                modelsProc.command = ["python3", root.scriptPath(), "models", "--engine", v]
-                modelsProc.running = true
-              }
-              Binding {
-                target: engineDropdown
-                property: "value"
-                value: root.rawStatus.active_engine || "hermes"
-              }
-            }
-
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: Style.space(6)
-
-              Text {
-                textFormat: Text.PlainText
-                text: "Omarchy default: " + (root.rawStatus.omarchy_default_agent || "unset")
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                color: root.dim
-                elide: Text.ElideRight
-              }
-
-              Button {
-                text: "Make " + (root.rawStatus.resolved_engine || "") + " the Omarchy default"
-                visible: ["hermes", "omp", "opencode", "pi", "claude", "codex"].indexOf(root.rawStatus.resolved_engine || "") !== -1
-                         && (root.rawStatus.omarchy_default_agent || "") !== (root.rawStatus.resolved_engine || "")
-                implicitHeight: Style.space(26)
-                fontSize: Style.space(10)
-                onClicked: root.makeOmarchyDefault()
-              }
-
-              Item { Layout.fillWidth: true }
-            }
-
-            Dropdown {
-              id: providerDropdown
-              Layout.fillWidth: true
-              label: "Provider (" + settingsViewItem.allProviders.length + " configured)"
-              options: settingsViewItem.providerOptions
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              onChanged: function(v) { root.selectedProviderId = v }
-              Binding {
-                target: providerDropdown
-                property: "value"
-                value: settingsViewItem.currentProviderObj ? settingsViewItem.currentProviderObj.id : ""
-              }
-            }
-
-            SearchableDropdown {
-              id: modelDropdown
-              Layout.fillWidth: true
-              label: "Model (" + settingsViewItem.modelOptions.length + " in " + settingsViewItem.currentProviderObj.name + ")"
-              options: settingsViewItem.modelOptions
-              placeholderText: "Search models…"
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              onChanged: function(v) {
-                if (v !== "")
-                  root.selectModel(v, settingsViewItem.currentProviderObj.id)
-              }
-              Binding {
-                target: modelDropdown
-                property: "value"
-                value: (root.selectedProviderId === root.rawStatus.active_provider)
-                       ? (root.rawStatus.active_model || "") : ""
-              }
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              text: "Hermes profile: " + (root.rawStatus.hermes_profile || "botty")
-                    + (root.rawStatus.hermes_profile === "default"
-                       ? " (dedicated botty profile not found — using the default profile)"
-                       : "")
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              color: root.dim
-              elide: Text.ElideRight
-              Layout.fillWidth: true
-            }
-
-            Item { Layout.fillHeight: true }
-          }
-
-          // ── TAB: SECURITY & SANDBOX ──
-          ColumnLayout {
-            visible: settingsViewItem.settingsTab === "sandbox"
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            spacing: Style.space(12)
-
-            Toggle {
-              Layout.fillWidth: true
-              label: "Sandboxed write protection"
-              description: root.sandboxMode
-                ? "Writes are denied until you approve. Full read access."
-                : "The engine gate still applies; a denied write can be proposed and approved once."
-              checked: root.sandboxMode
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              onClicked: root.toggleSandboxMode()
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              visible: root.sandboxMode && root.hermesEnforcement !== "enforced"
-              text: "Warning — sandbox not enforced: your Hermes profile config weakens it (" + root.hermesEnforcement + ")."
-              font.family: root.fontFamily
-              font.pixelSize: Style.space(10)
-              color: root.warning
-              wrapMode: Text.Wrap
-              Layout.fillWidth: true
-            }
-
-            Item { Layout.fillHeight: true }
-          }
-
-          // ── TAB: DESKTOP NOTIFICATIONS ──
-          ColumnLayout {
-            visible: settingsViewItem.settingsTab === "notifications"
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            spacing: Style.space(12)
-
-            Toggle {
-              Layout.fillWidth: true
-              label: "Desktop notifications"
-              description: "Native alerts via notify-send while the widget is closed."
-              checked: root.notificationConfig.enabled
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              onClicked: root.setNotificationPref("enabled", !root.notificationConfig.enabled)
-            }
-
-            Toggle {
-              Layout.fillWidth: true
-              label: "Task completed"
-              checked: root.notificationConfig.on_complete
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              onClicked: root.setNotificationPref("on_complete", !root.notificationConfig.on_complete)
-            }
-
-            Toggle {
-              Layout.fillWidth: true
-              label: "Permission required / blocked"
-              checked: root.notificationConfig.on_blocked
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              onClicked: root.setNotificationPref("on_blocked", !root.notificationConfig.on_blocked)
-            }
-
-            Toggle {
-              Layout.fillWidth: true
-              label: "Execution error & timeout"
-              checked: root.notificationConfig.on_error
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              onClicked: root.setNotificationPref("on_error", !root.notificationConfig.on_error)
-            }
-
-            Button {
-              iconText: "󰂚"
-              text: "Send Test Notification"
-              implicitHeight: Style.space(32)
-              fontSize: Style.space(10)
-              onClicked: root.testSystemNotification("complete")
-            }
-
-            Item { Layout.fillHeight: true }
-          }
-        }
-      }
-
-      // ========================================================= VIEW: LOGS & HERMES DEEP TRACE
-      Item {
-        id: logsViewItem
-        visible: root.currentView === "logs"
-        Layout.fillWidth: true
-        Layout.fillHeight: true
-
-        property string logTab: root.selectedMsgLog ? "inspected" : "hermes-trace" // "hermes-trace" | "hermes-agent" | "hermes-errors" | "botty-stream" | "inspected"
-
-        readonly property var hermesTraceObj: (root.logsData && root.logsData.hermes_trace) ? root.logsData.hermes_trace : null
-        readonly property var traceSteps: (hermesTraceObj && hermesTraceObj.steps) ? hermesTraceObj.steps : []
-
-        // Display-only truncation: the panel is 560px wide, so full reasoning
-        // traces and pretty-printed tool JSON made each step taller than the
-        // viewport. The Copy button still copies the full untruncated data.
-        function truncText(s, n) {
-          s = String(s || "")
-          return s.length > n ? s.substring(0, n) + "… [truncated in view — Copy for full text]" : s
-        }
-
-        ColumnLayout {
-          anchors.fill: parent
-          spacing: Style.space(6)
-
-          RowLayout {
-            Layout.fillWidth: true
-            spacing: Style.space(8)
-
-            Text {
-              textFormat: Text.PlainText
-              text: "Agent Logs"
-              font.family: root.fontFamily
-              font.pixelSize: Style.space(13)
-              font.bold: true
-              color: root.foreground
-              elide: Text.ElideRight
-              Layout.fillWidth: true
-            }
-
-            Item { Layout.fillWidth: true }
-
-            Button {
-              iconText: "󰌑"
-              text: "Back to Chat"
-              implicitHeight: Style.space(26)
-              fontSize: Style.space(9)
-              onClicked: { root.currentView = "chat" }
-            }
-          }
-
-          // Tab switchers & actions
-          RowLayout {
-            Layout.fillWidth: true
-            spacing: Style.space(4)
-
-            Button {
-              iconText: "󰈙"
-              text: "Trace"
-              selected: logsViewItem.logTab === "hermes-trace"
-              implicitHeight: Style.space(26)
-              fontSize: Style.space(9)
-              onClicked: { logsViewItem.logTab = "hermes-trace" }
-            }
-
-            Button {
-              iconText: "󰚩"
-              text: "Agent"
-              selected: logsViewItem.logTab === "hermes-agent"
-              implicitHeight: Style.space(26)
-              fontSize: Style.space(9)
-              onClicked: { logsViewItem.logTab = "hermes-agent" }
-            }
-
-            Button {
-              iconText: "󰅚"
-              text: "Errors"
-              selected: logsViewItem.logTab === "hermes-errors"
-              implicitHeight: Style.space(26)
-              fontSize: Style.space(9)
-              onClicked: { logsViewItem.logTab = "hermes-errors" }
-            }
-
-            Button {
-              iconText: "󰘦"
-              text: "Botty"
-              selected: logsViewItem.logTab === "botty-stream"
-              implicitHeight: Style.space(26)
-              fontSize: Style.space(9)
-              onClicked: { logsViewItem.logTab = "botty-stream" }
-            }
-
-            Button {
-              visible: Boolean(root.selectedMsgLog)
-              iconText: "󰈙"
-              text: "Inspected"
-              selected: logsViewItem.logTab === "inspected"
-              implicitHeight: Style.space(26)
-              fontSize: Style.space(9)
-              onClicked: { logsViewItem.logTab = "inspected" }
-            }
-
-            Item { Layout.fillWidth: true }
-
-            Button {
-              iconText: "󰑐"
-              tooltipText: "Refresh logs"
-              implicitWidth: Style.space(26)
-              implicitHeight: Style.space(26)
-              fontSize: Style.space(10)
-              onClicked: root.fetchLogs()
-            }
-
-            Button {
-              iconText: "󰆏"
-              tooltipText: "Copy active view to clipboard"
-              implicitWidth: Style.space(26)
-              implicitHeight: Style.space(26)
-              fontSize: Style.space(10)
-              onClicked: {
-                var contentToCopy = ""
-                if (logsViewItem.logTab === "hermes-trace") {
-                  contentToCopy = JSON.stringify(root.logsData.hermes_trace || {}, null, 2)
-                } else if (logsViewItem.logTab === "hermes-agent") {
-                  contentToCopy = root.logsData.hermes_agent_log || ""
-                } else if (logsViewItem.logTab === "hermes-errors") {
-                  contentToCopy = root.logsData.hermes_errors_log || ""
-                } else if (logsViewItem.logTab === "inspected" && root.selectedMsgLog) {
-                  contentToCopy = root.selectedMsgLog.raw_output || root.selectedMsgLog.content || ""
-                } else {
-                  contentToCopy = root.logsData.logs || ""
-                }
-                root.copyText(contentToCopy)
-              }
-            }
-
-            Button {
-              iconText: "󰆴"
-              tooltipText: "Clear botty.log"
-              implicitWidth: Style.space(26)
-              implicitHeight: Style.space(26)
-              fontSize: Style.space(10)
-              onClicked: root.clearLogsNow()
-            }
-          }
-
-          // Metadata badge if inspecting a message
-          BorderSurface {
-            visible: logsViewItem.logTab === "inspected" && Boolean(root.selectedMsgLog)
-            Layout.fillWidth: true
-            implicitHeight: insRow.implicitHeight + Style.space(8)
-            radius: Style.space(4)
-            color: root.alpha(root.accent, 0.1)
-            borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.3), root.accent)
-
-            RowLayout {
-              id: insRow
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.top: parent.top
-              anchors.margins: Style.space(6)
-              spacing: Style.space(6)
-
-              Text {
-                textFormat: Text.PlainText
-                text: "Turn: " + (root.selectedMsgLog ? (root.selectedMsgLog.engine || "agent") + " / " + (root.selectedMsgLog.model || "model") : "")
-                font.family: "JetBrainsMono Nerd Font"
-                font.pixelSize: Style.space(10)
-                font.bold: true
-                color: root.accent
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-              }
-
-              Button {
-                text: "Dismiss"
-                implicitHeight: Style.space(20)
-                fontSize: Style.space(9)
-                onClicked: {
-                  root.selectedMsgLog = null
-                  logsViewItem.logTab = "hermes-trace"
-                }
-              }
-            }
-          }
-
-          // ── TAB: HERMES STRUCTURED TASK TRACE ──
-          Item {
-            visible: logsViewItem.logTab === "hermes-trace"
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-
-            ColumnLayout {
-              anchors.fill: parent
-              spacing: Style.space(8)
-
-              // Session Summary Header
-              BorderSurface {
-                visible: Boolean(logsViewItem.hermesTraceObj && logsViewItem.hermesTraceObj.session)
-                Layout.fillWidth: true
-                implicitHeight: sessHdrRow.implicitHeight + Style.space(12)
-                radius: Style.space(6)
-                color: root.alpha(root.accent, 0.08)
-                borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.25), root.accent)
-
-                RowLayout {
-                  id: sessHdrRow
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.top: parent.top
-                  anchors.margins: Style.space(6)
-                  spacing: Style.space(10)
-
-                  Text {
-                    text: "🐼 " + (logsViewItem.hermesTraceObj && logsViewItem.hermesTraceObj.session ? logsViewItem.hermesTraceObj.session.id : "")
-                    textFormat: Text.PlainText
-                    font.family: "JetBrainsMono Nerd Font"
-                    font.pixelSize: Style.space(11)
-                    font.bold: true
-                    color: root.foreground
-                    elide: Text.ElideRight
-                    Layout.fillWidth: true
-                  }
-
-                  Text {
-                    text: "• Model: " + (logsViewItem.hermesTraceObj && logsViewItem.hermesTraceObj.session ? logsViewItem.hermesTraceObj.session.model : "")
-                    textFormat: Text.PlainText
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.space(10)
-                    color: root.dim
-                    elide: Text.ElideRight
-                    Layout.fillWidth: true
-                  }
-
-                  Item { Layout.fillWidth: true }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: {
-                      if (!logsViewItem.hermesTraceObj || !logsViewItem.hermesTraceObj.session || !logsViewItem.hermesTraceObj.session.tokens) return ""
-                      var tok = logsViewItem.hermesTraceObj.session.tokens
-                      return "Tokens: " + tok.input + " in / " + tok.output + " out" + (tok.reasoning ? (" (" + tok.reasoning + " thought)") : "")
-                    }
-                    font.family: "JetBrainsMono Nerd Font"
-                    font.pixelSize: Style.space(9)
-                    color: root.accent
-                  }
-                }
-              }
-
-              // Step-by-Step Trajectory List
-              BorderSurface {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                radius: Style.space(8)
-                color: root.alpha(root.foreground, 0.04)
-                borderSpec: Border.controlSpec("normal", root.alpha(root.foreground, 0.12), root.accent)
-
-                ScrollView {
-                  anchors.fill: parent
-                  anchors.margins: Style.space(8)
-                  clip: true
-                  ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
-
-                  ListView {
-                    id: traceList
-                    model: logsViewItem.traceSteps
-                    spacing: Style.space(6)
-
-                    delegate: Item {
-                      // Leave a gutter so the ScrollView's scrollbar never
-                      // covers the card's right edge.
-                      width: traceList.width - Style.space(10)
-                      implicitHeight: stepCard.implicitHeight + Style.space(4)
-
-                      BorderSurface {
-                        id: stepCard
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        implicitHeight: stepCol.implicitHeight + Style.space(14)
-                        radius: Style.space(6)
-                        color: modelData.role === "user" ? root.alpha(root.accent, 0.1) : (modelData.role === "tool" ? root.alpha(root.foreground, 0.03) : root.alpha(root.foreground, 0.06))
-                        borderSpec: Border.controlSpec("normal", modelData.role === "user" ? root.alpha(root.accent, 0.3) : root.alpha(root.foreground, 0.1), root.accent)
-
-                        ColumnLayout {
-                          id: stepCol
-                          anchors.left: parent.left
-                          anchors.right: parent.right
-                          anchors.top: parent.top
-                          anchors.margins: Style.space(5)
-                          spacing: Style.space(4)
-
-                          // Step Header
                           RowLayout {
                             Layout.fillWidth: true
                             spacing: Style.space(6)
 
-                            Text {
-                              textFormat: Text.PlainText
-                              text: modelData.role === "user" ? "USER" : (modelData.role === "tool" ? ("TOOL · " + (modelData.tool_name || "tool")) : "ASSISTANT")
-                              font.family: "JetBrainsMono Nerd Font"
-                              font.pixelSize: Style.space(10)
-                              font.bold: true
-                              color: root.foreground
+                            Button {
+                              visible: root.cardIsApprovable(modelData)
+                              iconText: "󰄬"
+                              text: (modelData.sandbox_mode === true) ? "Approve & bypass sandbox" : "Approve & run once"
+                              selected: true
+                              implicitHeight: Style.space(28)
+                              fontSize: Style.space(10)
+                              enabled: !root.isProcessing
+                              onClicked: root.approveSandboxBypass(String(modelData.id || ""))
                             }
-
+                            Button {
+                              visible: !modelData.sandbox_approved_at && !modelData.sandbox_denied_at
+                              iconText: "󰅖"
+                              text: (modelData.sandbox_mode === true) ? "Deny (keep sandboxed)" : "Deny"
+                              implicitHeight: Style.space(28)
+                              fontSize: Style.space(10)
+                              enabled: !root.isProcessing
+                              onClicked: root.denySandboxRequest(String(modelData.id || ""))
+                            }
                             Item { Layout.fillWidth: true }
-
-                            Text {
-                              textFormat: Text.PlainText
-                              text: Model.formatHermesTimestamp(modelData.timestamp)
-                              font.family: "JetBrainsMono Nerd Font"
-                              font.pixelSize: Style.space(9)
-                              color: root.dim
-                            }
                           }
-
-                          // Reasoning / Thinking Box
-                          BorderSurface {
-                            visible: Boolean(modelData.reasoning)
+                          Text {
+                            visible: !!modelData.sandbox_denied_at
+                            text: "Denied — re-run the task for a fresh card."
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            color: root.dim
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.space(10)
                             Layout.fillWidth: true
-                            implicitHeight: rCol.implicitHeight + Style.space(10)
-                            radius: Style.space(4)
-                            color: root.alpha(root.accent, 0.06)
-                            borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.2), root.accent)
+                          }
+                          Text {
+                            visible: !!modelData.sandbox_approved_at
+                            text: "Approval already used — re-run the task for a fresh card."
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            color: root.dim
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.space(10)
+                            Layout.fillWidth: true
+                          }
+                          Text {
+                            visible: !!modelData.sandbox_request && !modelData.sandbox_approved_at
+                              && !modelData.sandbox_denied_at && !root.cardIsApprovable(modelData)
+                            text: "This card cannot be approved (incomplete or older than 30 minutes). Re-run the task sandboxed for a fresh card."
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            color: root.warning
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.space(10)
+                            Layout.fillWidth: true
+                          }
+                        }
+                      }
+                    }
+                  }
 
-                            ColumnLayout {
-                              id: rCol
-                              anchors.left: parent.left
-                              anchors.right: parent.right
-                              anchors.top: parent.top
-                              anchors.margins: Style.space(5)
-                              spacing: Style.space(3)
+                  RowLayout {
+                    visible: root.isProcessing
+                    width: parent.width
+                    spacing: Style.space(6)
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "󰑐"
+                      color: root.accent
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(12)
+                      opacity: root.pulseOpacity
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      text: root.rawStatus.headline || "Thinking…"
+                      color: root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(10)
+                    }
+                  }
+                }
+              }
 
-                              Text {
-                                textFormat: Text.PlainText
-                                text: "REASONING:"
-                                font.family: "JetBrainsMono Nerd Font"
-                                font.pixelSize: Style.space(9)
-                                font.bold: true
-                                color: root.accent
-                                elide: Text.ElideRight
-                                Layout.fillWidth: true
-                              }
+              // Error / toast banner
+              BorderSurface {
+                visible: root.toastText.length > 0
+                  || (root.rawStatus.state === "error" && String(root.rawStatus.last_error || "").length > 0)
+                Layout.fillWidth: true
+                radius: Style.space(6)
+                color: root.alpha(root.urgent, 0.08)
+                borderSpec: Border.controlSpec("normal", root.urgent, root.accent)
+                implicitHeight: bannerText.implicitHeight + Style.space(10)
+                Text {
+                  id: bannerText
+                  x: Style.space(6)
+                  y: Style.space(5)
+                  width: parent.width - Style.space(12)
+                  text: root.toastText.length > 0 ? root.toastText : String(root.rawStatus.last_error || "")
+                  textFormat: Text.PlainText
+                  wrapMode: Text.Wrap
+                  color: root.urgent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.space(10)
+                }
+              }
 
-                              TextEdit {
-                                text: logsViewItem.truncText(modelData.reasoning || "", 600)
-                                textFormat: TextEdit.PlainText
-                                font.family: "JetBrainsMono Nerd Font"
-                                font.pixelSize: Style.space(9)
-                                color: root.foreground
-                                wrapMode: TextEdit.Wrap
-                                Layout.fillWidth: true
-                                readOnly: true
-                                selectByMouse: true
-                                mouseSelectionMode: TextEdit.SelectCharacters
-                                cursorVisible: false
-                                activeFocusOnPress: false
-                              }
+              // ── Composer: one integrated surface with an action toolbar ────
+              BorderSurface {
+                id: promptInputContainer
+                Layout.fillWidth: true
+                radius: Style.cornerRadius
+                color: Style.controlFill(promptInput.activeFocus, promptInput.hovered, root.foreground, root.accent)
+                borderSpec: Border.controlSpec(promptInput.activeFocus ? "focus" : (promptInput.hovered ? "hover-cursor" : "normal"), root.foreground, root.accent)
+                implicitHeight: composerCol.implicitHeight
+
+                ColumnLayout {
+                  id: composerCol
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.top: parent.top
+                  spacing: 0
+
+                  RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Style.space(30)
+                    Layout.leftMargin: Style.space(6)
+                    Layout.rightMargin: Style.space(6)
+                    Layout.topMargin: Style.space(2)
+                    spacing: Style.space(4)
+
+                    Repeater {
+                      model: [
+                        { key: "attach", icon: "󰐕", label: "Attach", active: root.attachedFilePath.length > 0 },
+                        { key: "screenshot", icon: "󰄀", label: "Screenshot", active: root.screenContextEnabled },
+                        { key: "context", icon: "󰘦", label: "Context", active: root.situationContextEnabled },
+                        { key: "sandbox", icon: root.sandboxMode ? "󰒃" : "󰒄", label: "Sandbox", active: root.sandboxMode }
+                      ]
+                      delegate: Rectangle {
+                        id: chip
+                        readonly property bool hovered: chipMouse.containsMouse
+                        Layout.preferredHeight: Style.space(26)
+                        Layout.preferredWidth: composerChipRow.implicitWidth + Style.space(18)
+                        implicitHeight: Style.space(26)
+                        radius: Style.space(6)
+                        color: modelData.active
+                          ? Style.selectedFillFor(root.foreground, root.accent)
+                          : (chip.hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
+                        border.width: 1
+                        border.color: modelData.active ? root.accent : root.alpha(root.foreground, 0.22)
+                        scale: chipMouse.pressed ? 0.97 : 1.0
+                        opacity: root.isProcessing ? 0.5 : 1.0
+                        Behavior on color { ColorAnimation { duration: 120 } }
+                        Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+
+                        RowLayout {
+                          id: composerChipRow
+                          anchors.centerIn: parent
+                          spacing: Style.space(5)
+                          Text {
+                            textFormat: Text.PlainText
+                            text: modelData.icon
+                            color: modelData.active ? root.accent : (chip.hovered ? root.foreground : root.muted)
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.space(12)
+                            scale: chip.hovered ? 1.15 : 1.0
+                            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                            Behavior on color { ColorAnimation { duration: 120 } }
+                          }
+                          Text {
+                            textFormat: Text.PlainText
+                            text: modelData.label
+                            color: modelData.active ? root.foreground : (chip.hovered ? root.foreground : root.dim)
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.space(10)
+                            font.bold: modelData.active
+                            Behavior on color { ColorAnimation { duration: 120 } }
+                          }
+                        }
+
+                        MouseArea {
+                          id: chipMouse
+                          anchors.fill: parent
+                          enabled: !root.isProcessing
+                          hoverEnabled: true
+                          acceptedButtons: Qt.LeftButton | Qt.RightButton
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: function (mouse) {
+                            if (modelData.key === "attach") {
+                              if (mouse.button === Qt.RightButton) root.attachClipboardImage()
+                              else root.pickFile()
+                            } else if (modelData.key === "screenshot") {
+                              root.toggleScreenshot()
+                            } else if (modelData.key === "context") {
+                              root.toggleSituationContext()
+                            } else if (modelData.key === "sandbox") {
+                              root.toggleSandboxMode()
                             }
                           }
+                        }
+                      }
+                    }
 
-                          // Tool Invocations List
-                          Repeater {
-                            model: modelData.tool_calls || []
-                            delegate: BorderSurface {
-                              Layout.fillWidth: true
-                              implicitHeight: tcCol.implicitHeight + Style.space(10)
-                              radius: Style.space(4)
-                              color: root.alpha(root.accent, 0.08)
-                              borderSpec: Border.controlSpec("normal", root.alpha(root.accent, 0.3), root.accent)
+                    Item { Layout.fillWidth: true }
+                  }
 
-                              ColumnLayout {
-                                id: tcCol
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.margins: Style.space(5)
-                                spacing: Style.space(3)
+                  // Active attachments summary
+                  RowLayout {
+                    visible: root.attachedFilePath.length > 0 || root.situationContextEnabled
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Style.space(8)
+                    Layout.rightMargin: Style.space(6)
+                    spacing: Style.space(6)
 
-                                RowLayout {
-                                  spacing: Style.space(6)
+                    Text {
+                      visible: root.attachedFilePath.length > 0
+                      textFormat: Text.PlainText
+                      text: (root.attachedFileIsImage ? "󰋩 " : "󰈙 ") + (root.attachedFileName || "attachment")
+                        + (root.attachedFileSize ? " · " + root.attachedFileSize : "")
+                      color: root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(9)
+                      elide: Text.ElideRight
+                      Layout.fillWidth: true
+                    }
+                    Text {
+                      visible: root.situationContextEnabled
+                      textFormat: Text.PlainText
+                      text: root.situationData
+                        ? Model.formatSituationSummary(root.situationData).title
+                        : "Context capturing…"
+                      color: root.accent
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(9)
+                      elide: Text.ElideRight
+                      Layout.fillWidth: true
+                    }
+                    Button {
+                      visible: root.attachedFilePath.length > 0
+                      iconText: "󰅖"
+                      tooltipText: "Remove attachment"
+                      implicitWidth: Style.space(20)
+                      implicitHeight: Style.space(20)
+                      fontSize: Style.space(9)
+                      onClicked: {
+                        root.attachedFilePath = ""
+                        root.attachedFileName = ""
+                        root.attachedFileSize = ""
+                        root.attachedFileIsImage = false
+                      }
+                    }
+                    Button {
+                      visible: root.situationContextEnabled
+                      iconText: "󰅖"
+                      tooltipText: "Remove context"
+                      implicitWidth: Style.space(20)
+                      implicitHeight: Style.space(20)
+                      fontSize: Style.space(9)
+                      onClicked: root.toggleSituationContext(false)
+                    }
+                    Item { Layout.fillWidth: true }
+                  }
 
-                                  Text {
-                                    textFormat: Text.PlainText
-                                    text: Model.formatToolBadge(modelData.name).icon + " TOOL CALL: " + modelData.name
-                                    font.family: "JetBrainsMono Nerd Font"
-                                    font.pixelSize: Style.space(9)
-                                    font.bold: true
-                                    color: root.accent
-                                  }
-                                }
+                  // One-line input
+                  TextField {
+                    id: promptInput
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Style.space(6)
+                    Layout.rightMargin: Style.space(6)
+                    Layout.preferredHeight: Style.space(32)
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                    color: root.foreground
+                    selectionColor: Style.selectionFillFor(root.foreground, root.accent)
+                    selectedTextColor: root.foreground
+                    placeholderTextColor: Qt.darker(root.foreground, 1.6)
+                    placeholderText: root.isProcessing ? "Botty is thinking…"
+                      : root.screenContextEnabled ? "Ask about the screen… (Enter to send)"
+                      : "Ask Botty… (Enter to send)"
+                    selectByMouse: true
+                    mouseSelectionMode: TextInput.SelectCharacters
+                    leftPadding: Style.spacing.controlPaddingX
+                    rightPadding: Style.spacing.controlPaddingX
+                    background: null
+                    onTextChanged: root.promptText = text
 
-                                TextEdit {
-                                  text: logsViewItem.truncText(typeof modelData.arguments === "object" ? JSON.stringify(modelData.arguments) : String(modelData.arguments || ""), 500)
-                                  textFormat: TextEdit.PlainText
-                                  font.family: "JetBrainsMono Nerd Font"
-                                  font.pixelSize: Style.space(9)
-                                  color: root.foreground
-                                  wrapMode: TextEdit.Wrap
-                                  Layout.fillWidth: true
-                                  readOnly: true
-                                  selectByMouse: true
-                                  mouseSelectionMode: TextEdit.SelectCharacters
-                                  cursorVisible: false
-                                  activeFocusOnPress: false
-                                }
-                              }
-                            }
+                    Keys.onReturnPressed: function (event) {
+                      if (!root.isProcessing)
+                        root.sendQuery(root.promptText, { screen: root.screenContextEnabled, situation: root.situationContextEnabled })
+                      event.accepted = true
+                    }
+                    Keys.onEnterPressed: function (event) {
+                      if (!root.isProcessing)
+                        root.sendQuery(root.promptText, { screen: root.screenContextEnabled, situation: root.situationContextEnabled })
+                      event.accepted = true
+                    }
+                    Keys.onPressed: function (event) {
+                      if (event.key === Qt.Key_Escape) { root.close(); event.accepted = true }
+                      else if (event.key === Qt.Key_PageUp) { root.scrollChat(-4); event.accepted = true }
+                      else if (event.key === Qt.Key_PageDown) { root.scrollChat(4); event.accepted = true }
+                    }
+                  }
+
+                  // Footer: sandbox indicator + Send
+                  RowLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Style.space(30)
+                    Layout.leftMargin: Style.space(6)
+                    Layout.rightMargin: Style.space(6)
+                    Layout.bottomMargin: Style.space(4)
+                    spacing: Style.space(6)
+
+                    Text {
+                      textFormat: Text.PlainText
+                      text: root.sandboxMode ? "Sandbox on" : "Sandbox off"
+                      color: root.sandboxMode ? root.accent : root.muted
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(9)
+                    }
+                    Item { Layout.fillWidth: true }
+                    Button {
+                      id: sendBtn
+                      iconText: "󰒭"
+                      text: "Send"
+                      enabled: !root.isProcessing
+                      selected: true
+                      implicitHeight: Style.space(28)
+                      fontSize: Style.space(10)
+                      onClicked: root.sendQuery(root.promptText, { screen: root.screenContextEnabled, situation: root.situationContextEnabled })
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // ── MEMORIES (lazy) ───────────────────────────────────────────────
+          Loader {
+            id: memoriesLoader
+            anchors.fill: parent
+            active: root.currentView === "memories"
+            sourceComponent: memoriesComponent
+          }
+          Component {
+            id: memoriesComponent
+            Item {
+              id: memoriesRoot
+              property bool userFact: false
+              readonly property bool activeInputFocus: memInput.activeFocus
+              function typeKey(t) {
+                memInput.forceActiveFocus()
+                memInput.insert(memInput.cursorPosition, t)
+              }
+              anchors.fill: parent
+
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: Style.space(8)
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+
+                  TextField {
+                    id: memInput
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Style.space(30)
+                    placeholderText: "Add a memory…"
+                    placeholderTextColor: Qt.darker(root.foreground, 1.6)
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                    selectionColor: Style.selectionFillFor(root.foreground, root.accent)
+                    selectedTextColor: root.foreground
+                    selectByMouse: true
+                    background: Rectangle {
+                      radius: Style.space(6)
+                      color: Style.controlFill(memInput.activeFocus, false, root.foreground, root.accent)
+                      border.width: 1
+                      border.color: root.alpha(root.foreground, 0.22)
+                    }
+                    Keys.onReturnPressed: function (event) {
+                      if (memInput.text.trim().length > 0) {
+                        root.addMemory(memInput.text, memoriesRoot.userFact)
+                        memInput.text = ""
+                      }
+                      event.accepted = true
+                    }
+                  }
+                  Button {
+                    text: "User fact"
+                    selected: memoriesRoot.userFact
+                    implicitHeight: Style.space(30)
+                    fontSize: Style.space(9)
+                    onClicked: memoriesRoot.userFact = !memoriesRoot.userFact
+                  }
+                  Button {
+                    text: "Save"
+                    implicitHeight: Style.space(30)
+                    fontSize: Style.space(10)
+                    enabled: memInput.text.trim().length > 0
+                    onClicked: {
+                      root.addMemory(memInput.text, memoriesRoot.userFact)
+                      memInput.text = ""
+                    }
+                  }
+                }
+
+                Flickable {
+                  id: memFlick
+                  Layout.fillWidth: true
+                  Layout.fillHeight: true
+                  contentWidth: width
+                  contentHeight: memCol.implicitHeight
+                  clip: true
+                  boundsBehavior: Flickable.StopAtBounds
+                  ScrollBar.vertical: ThemedScrollBar {
+                    policy: ScrollBar.AsNeeded
+                    anchors.right: parent.right
+                    anchors.rightMargin: -Style.space(4)
+                  }
+
+                  ColumnLayout {
+                    id: memCol
+                    width: memFlick.width - Style.space(10)
+                    spacing: Style.space(6)
+
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "Memories (" + root.memoriesData.length + ")"
+                      color: root.accent
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(11)
+                      font.bold: true
+                      Layout.fillWidth: true
+                    }
+                    Text {
+                      visible: root.memoriesData.length === 0
+                      text: "No memories yet."
+                      textFormat: Text.PlainText
+                      color: root.muted
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      Layout.fillWidth: true
+                    }
+                    Repeater {
+                      model: root.memoriesData
+                      delegate: BorderSurface {
+                        Layout.fillWidth: true
+                        radius: Style.space(6)
+                        color: root.alpha(root.foreground, 0.03)
+                        borderSpec: Border.controlSpec("normal", root.foreground, root.accent)
+                        implicitHeight: memRow.implicitHeight + Style.space(12)
+
+                        RowLayout {
+                          id: memRow
+                          anchors.left: parent.left
+                          anchors.right: parent.right
+                          anchors.top: parent.top
+                          anchors.margins: Style.space(6)
+                          spacing: Style.space(6)
+
+                          Text {
+                            textFormat: Text.PlainText
+                            text: modelData.type === "user" ? "USER" : "MEM"
+                            color: root.accent
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.space(8)
+                            font.bold: true
+                            Layout.alignment: Qt.AlignTop
                           }
-
-                          // Main Content Text
                           TextEdit {
-                            visible: Boolean(modelData.content)
-                            text: logsViewItem.truncText(modelData.content || "", 1500)
+                            text: String(modelData.text || "")
                             textFormat: TextEdit.PlainText
                             wrapMode: TextEdit.Wrap
-                            font.family: modelData.role === "tool" ? "JetBrainsMono Nerd Font" : root.fontFamily
-                            font.pixelSize: Style.space(10)
-                            color: root.foreground
-                            Layout.fillWidth: true
                             readOnly: true
                             selectByMouse: true
-                            mouseSelectionMode: TextEdit.SelectCharacters
                             cursorVisible: false
                             activeFocusOnPress: false
+                            color: root.foreground
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.space(10)
                             selectionColor: root.alpha(root.accent, 0.4)
                             selectedTextColor: root.foreground
+                            Layout.fillWidth: true
+                          }
+                          Button {
+                            iconText: "󰆴"
+                            tooltipText: "Delete memory"
+                            implicitWidth: Style.space(22)
+                            implicitHeight: Style.space(22)
+                            fontSize: Style.space(9)
+                            Layout.alignment: Qt.AlignTop
+                            onClicked: root.deleteMemory(String(modelData.id || ""), modelData.type === "user")
+                          }
+                        }
+                      }
+                    }
+
+                    Rectangle {
+                      Layout.fillWidth: true
+                      height: 1
+                      color: root.alpha(root.foreground, 0.1)
+                    }
+
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "Skills (" + root.skillsData.length + ")"
+                      color: root.accent
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(11)
+                      font.bold: true
+                      Layout.fillWidth: true
+                    }
+                    Text {
+                      visible: root.skillsData.length === 0
+                      text: "No skills found."
+                      textFormat: Text.PlainText
+                      color: root.muted
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      Layout.fillWidth: true
+                    }
+                    Repeater {
+                      model: root.skillsData
+                      delegate: RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Style.space(6)
+                        Text {
+                          textFormat: Text.PlainText
+                          text: "󰘦"
+                          color: root.accent
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.space(11)
+                          Layout.alignment: Qt.AlignTop
+                        }
+                        ColumnLayout {
+                          Layout.fillWidth: true
+                          spacing: 0
+                          Text {
+                            textFormat: Text.PlainText
+                            text: String(modelData.name || "")
+                            color: root.foreground
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.space(10)
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                          }
+                          Text {
+                            textFormat: Text.PlainText
+                            text: String(modelData.description || "")
+                            color: root.muted
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.space(9)
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
                           }
                         }
                       }
@@ -4972,48 +1722,222 @@ Panel {
             }
           }
 
-          // ── TAB: RAW LOG STREAM (Agent / Errors / Botty / Inspected) ──
-          BorderSurface {
-            visible: logsViewItem.logTab !== "hermes-trace"
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            radius: Style.space(8)
-            color: root.alpha(root.foreground, 0.04)
-            borderSpec: Border.controlSpec("normal", root.alpha(root.foreground, 0.12), root.accent)
-
-            ScrollView {
+          // ── SETTINGS (lazy) ───────────────────────────────────────────────
+          Loader {
+            id: settingsLoader
+            anchors.fill: parent
+            active: root.currentView === "settings"
+            sourceComponent: settingsComponent
+          }
+          Component {
+            id: settingsComponent
+            Item {
+              id: settingsRoot
+              property bool dropdownOpen: engineDropdown.popupOpen || modelDropdown.popupOpen
               anchors.fill: parent
-              anchors.margins: Style.space(8)
-              clip: true
-              ScrollBar.vertical: ThemedScrollBar { policy: ScrollBar.AsNeeded }
 
-              TextEdit {
-                id: logDisplayArea
-                width: parent.width - Style.space(10)
-                text: {
-                  if (logsViewItem.logTab === "hermes-agent") {
-                    return root.logsData.hermes_agent_log || "(Hermes agent.log is empty or not yet generated)"
-                  }
-                  if (logsViewItem.logTab === "hermes-errors") {
-                    return root.logsData.hermes_errors_log || "(No Hermes errors recorded in errors.log ✓)"
-                  }
-                  if (logsViewItem.logTab === "inspected" && root.selectedMsgLog) {
-                    return root.selectedMsgLog.raw_output || root.selectedMsgLog.content || "(No raw output saved for this message)"
-                  }
-                  return root.logsData.logs || "(Botty widget log file is empty: " + (root.logsData.log_path || "~/.local/share/botty/botty.log") + ")"
+              Flickable {
+                anchors.fill: parent
+                contentWidth: width
+                contentHeight: settingsCol.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ThemedScrollBar {
+                  policy: ScrollBar.AsNeeded
+                  anchors.right: parent.right
+                  anchors.rightMargin: -Style.space(4)
                 }
-                textFormat: TextEdit.PlainText
-                wrapMode: TextEdit.Wrap
-                font.family: "JetBrainsMono Nerd Font"
-                font.pixelSize: Style.space(10)
-                color: root.foreground
-                readOnly: true
-                selectByMouse: true
-                mouseSelectionMode: TextEdit.SelectCharacters
-                cursorVisible: false
-                activeFocusOnPress: false
-                selectionColor: root.alpha(root.accent, 0.4)
-                selectedTextColor: root.foreground
+
+                ColumnLayout {
+                  id: settingsCol
+                  width: settingsRoot.width - Style.space(10)
+                  spacing: Style.space(8)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "AGENT"
+                    color: root.accent
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.space(10)
+                    font.bold: true
+                    Layout.fillWidth: true
+                  }
+
+                  Dropdown {
+                    id: engineDropdown
+                    Layout.fillWidth: true
+                    label: "Engine"
+                    options: root.engineOptions
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    onChanged: function (v) { root.setEngine(v) }
+                    Binding {
+                      target: engineDropdown
+                      property: "value"
+                      value: root.rawStatus.active_engine || "omarchy-default"
+                    }
+                  }
+
+                  RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.space(6)
+
+                    Text {
+                      textFormat: Text.PlainText
+                      text: "Omarchy default: " + (root.rawStatus.omarchy_default_agent || "unset")
+                        + "  ·  Botty runs: " + (root.rawStatus.resolved_engine || "hermes")
+                      color: root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.space(10)
+                      elide: Text.ElideRight
+                      Layout.fillWidth: true
+                    }
+                    Button {
+                      visible: ["hermes", "omp", "opencode", "pi", "claude", "codex"]
+                        .indexOf(root.rawStatus.resolved_engine || "") !== -1
+                        && (root.rawStatus.omarchy_default_agent || "") !== (root.rawStatus.resolved_engine || "")
+                      text: "Make " + (root.rawStatus.resolved_engine || "") + " Omarchy default"
+                      implicitHeight: Style.space(26)
+                      fontSize: Style.space(9)
+                      onClicked: root.makeOmarchyDefault(root.rawStatus.resolved_engine || "")
+                    }
+                  }
+
+                  Dropdown {
+                    id: modelDropdown
+                    visible: (root.rawStatus.resolved_engine || "hermes") === "hermes" && root.modelOptions.length > 0
+                    Layout.fillWidth: true
+                    label: "Model"
+                    options: root.modelOptions
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    onChanged: function (v) { root.setModelFromValue(v) }
+                    Binding {
+                      target: modelDropdown
+                      property: "value"
+                      value: (root.rawStatus.active_provider || "") + "|" + (root.rawStatus.active_model || "")
+                    }
+                  }
+
+                  Text {
+                    visible: (root.rawStatus.resolved_engine || "hermes") === "hermes" && root.modelOptions.length === 0
+                    textFormat: Text.PlainText
+                    text: "Model: " + (root.rawStatus.active_model || "default")
+                      + (root.rawStatus.active_provider ? " (" + root.rawStatus.active_provider + ")" : "")
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.space(10)
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                  }
+
+                  Rectangle { Layout.fillWidth: true; height: 1; color: root.alpha(root.foreground, 0.1) }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "SANDBOX"
+                    color: root.accent
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.space(10)
+                    font.bold: true
+                    Layout.fillWidth: true
+                  }
+
+                  Toggle {
+                    Layout.fillWidth: true
+                    label: "Sandbox mode"
+                    description: root.sandboxMode
+                      ? "Writes are denied until you approve them."
+                      : "Sandbox off — the engine's own gate still applies."
+                    checked: root.sandboxMode
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    onClicked: root.toggleSandboxMode()
+                  }
+
+                  Text {
+                    visible: root.sandboxMode && (root.rawStatus.resolved_engine || "hermes") !== "hermes"
+                    textFormat: Text.PlainText
+                    text: "Sandbox is only technically enforced on Hermes. Switch the engine to Hermes or turn Sandbox off."
+                    wrapMode: Text.Wrap
+                    color: root.warning
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.space(10)
+                    Layout.fillWidth: true
+                  }
+
+                  Text {
+                    visible: root.sandboxMode && (root.rawStatus.hermes_enforcement || "enforced") !== "enforced"
+                      && (root.rawStatus.hermes_enforcement || "") !== "off"
+                    textFormat: Text.PlainText
+                    text: "Warning — Hermes approval gate weakened: " + (root.rawStatus.hermes_enforcement || "")
+                    wrapMode: Text.Wrap
+                    color: root.warning
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.space(10)
+                    Layout.fillWidth: true
+                  }
+
+                  Rectangle { Layout.fillWidth: true; height: 1; color: root.alpha(root.foreground, 0.1) }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: "NOTIFICATIONS"
+                    color: root.accent
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.space(10)
+                    font.bold: true
+                    Layout.fillWidth: true
+                  }
+
+                  Toggle {
+                    Layout.fillWidth: true
+                    label: "Desktop notifications"
+                    description: "Native alerts while the widget is closed."
+                    checked: root.notificationConfig.enabled !== false
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    onClicked: root.setNotificationPref("enabled")
+                  }
+                  Toggle {
+                    Layout.fillWidth: true
+                    label: "Task completed"
+                    checked: root.notificationConfig.on_complete !== false
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    onClicked: root.setNotificationPref("on_complete")
+                  }
+                  Toggle {
+                    Layout.fillWidth: true
+                    label: "Permission required"
+                    checked: root.notificationConfig.on_blocked !== false
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    onClicked: root.setNotificationPref("on_blocked")
+                  }
+                  Toggle {
+                    Layout.fillWidth: true
+                    label: "Error / timeout"
+                    checked: root.notificationConfig.on_error !== false
+                    foreground: root.foreground
+                    accent: root.accent
+                    fontFamily: root.fontFamily
+                    onClicked: root.setNotificationPref("on_error")
+                  }
+                  Button {
+                    iconText: "󰂚"
+                    text: "Send test notification"
+                    implicitHeight: Style.space(26)
+                    fontSize: Style.space(9)
+                    onClicked: root.testNotification()
+                  }
+                }
               }
             }
           }
@@ -5021,5 +1945,4 @@ Panel {
       }
     }
   }
-}
 }

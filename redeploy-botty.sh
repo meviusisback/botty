@@ -11,7 +11,7 @@ if [[ ! -d "$DEST_DIR" ]]; then
   exit 1
 fi
 
-for f in Panel.qml ThemedScrollBar.qml botty_backend.py; do
+for f in Panel.qml ThemedScrollBar.qml botty_backend.py Model.js ActiveMark.js manifest.json; do
   if [[ -f "$SRC_DIR/$f" ]]; then
     cp "$SRC_DIR/$f" "$DEST_DIR/$f"
     echo "copied $f"

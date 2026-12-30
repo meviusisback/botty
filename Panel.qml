@@ -94,7 +94,7 @@ Panel {
   property string toastText: ""
   property real pulseOpacity: 1.0
   property double nowTick: Date.now()
-  readonly property int maxHistoryMessages: 1000
+  readonly property int maxHistoryMessages: 400
 
   readonly property bool isProcessing: (rawStatus && rawStatus.state === "working") || askProc.running
   readonly property bool canSend: !root.isProcessing
@@ -177,10 +177,23 @@ Panel {
     if (Array.isArray(data.skills)) root.skillsData = data.skills
     if (data.history && Array.isArray(data.history.messages)) {
       var h = root.clampHistory(data.history)
-      root.historyData = h
-      root.historyRev = h.rev || 0
-      Qt.callLater(root.scrollChatToEnd)
+      if (root.applyHistoryIfChanged(h))
+        Qt.callLater(root.scrollChatToEnd)
     }
+  }
+
+  function applyHistoryIfChanged(h) {
+    var nextRev = h.rev || 0
+    var curMsgs = (root.historyData && root.historyData.messages) || []
+    var nextMsgs = h.messages || []
+    var curLen = root.historyData ? curMsgs.length : -1
+    var curLastId = curLen > 0 ? String((curMsgs[curLen - 1] || {}).id || "") : ""
+    var nextLastId = nextMsgs.length > 0 ? String((nextMsgs[nextMsgs.length - 1] || {}).id || "") : ""
+    var changed = !root.historyData || nextRev !== root.historyRev || nextMsgs.length !== curLen || nextLastId !== curLastId
+    if (!changed) return false
+    root.historyData = h
+    root.historyRev = nextRev
+    return true
   }
 
   function clampHistory(data) {
@@ -254,23 +267,27 @@ Panel {
     if (now - m.sandbox_minted_at > 1800) return false
     return true
   }
-  readonly property string pendingPermissionId: (function () {
+  readonly property bool hasPendingPermissionCandidate: (function () {
+    var msgs = (root.historyData && root.historyData.messages) || []
+    for (var i = msgs.length - 1; i >= 0; i--) {
+      var m = msgs[i]
+      if (m && m.role === "assistant" && m.sandbox_request === true
+          && !m.sandbox_approved_at && !m.sandbox_denied_at)
+        return true
+    }
+    return false
+  })()
+  readonly property var pendingPermissionCard: (function () {
     var msgs = (root.historyData && root.historyData.messages) || []
     for (var i = msgs.length - 1; i >= 0; i--) {
       var m = msgs[i]
       if (!m || m.role !== "assistant" || m.sandbox_request !== true) continue
-      if (root.cardIsApprovable(m)) return String(m.id || "")
+      if (root.cardIsApprovable(m)) return m
     }
-    return ""
-  })()
-  readonly property var pendingPermissionCard: (function () {
-    var id = root.pendingPermissionId
-    if (id === "") return null
-    var msgs = (root.historyData && root.historyData.messages) || []
-    for (var i = 0; i < msgs.length; i++)
-      if (msgs[i] && String(msgs[i].id || "") === id) return msgs[i]
     return null
   })()
+  readonly property string pendingPermissionId: root.pendingPermissionCard
+    ? String(root.pendingPermissionCard.id || "") : ""
 
   function findMessageById(messageId) {
     var id = String(messageId || "")
@@ -417,7 +434,20 @@ Panel {
   function toggleSandboxMode() {
     root.sandboxMode = !root.sandboxMode
     root.rawStatus = Object.assign({}, root.rawStatus, { sandbox_mode: root.sandboxMode })
-    root.runBackend(["set-sandbox", root.sandboxMode ? "true" : "false"], function () { root.refresh() })
+    root.runBackend(["set-sandbox", root.sandboxMode ? "true" : "false"], function (out) {
+      try {
+        var d = JSON.parse(out || "{}")
+        if (d && d.ok) {
+          root.sandboxMode = d.sandbox_mode === true
+          root.rawStatus = Object.assign({}, root.rawStatus, {
+            sandbox_mode: root.sandboxMode,
+            hermes_enforcement: d.hermes_enforcement || root.rawStatus.hermes_enforcement
+          })
+          return
+        }
+      } catch (e) {}
+      root.refresh()
+    })
   }
   function copyText(text) {
     if (!text) return
@@ -429,7 +459,12 @@ Panel {
     root.runBackend(["clear"], function (out) {
       try {
         var d = JSON.parse(out || "{}")
-        if (d && d.ok === false && d.error) root.showToast(String(d.error))
+        if (d && d.ok === false && d.error) { root.showToast(String(d.error)); root.refresh(); return }
+        if (d && d.ok) {
+          root.historyData = { session_id: "botty-widget", messages: [] }
+          root.rawStatus = Object.assign({}, root.rawStatus, { state: "idle", headline: "Ready", last_query: "", last_error: "" })
+          return
+        }
       } catch (e) {}
       root.refresh()
     })
@@ -437,13 +472,41 @@ Panel {
 
   // ── Settings and memories ─────────────────────────────────────────────────
   function setEngine(engineId) {
-    root.runBackend(["set-engine", String(engineId)], function () { root.refresh() })
+    root.runBackend(["set-engine", String(engineId)], function (out) {
+      try {
+        var d = JSON.parse(out || "{}")
+        if (d && d.ok) {
+          root.rawStatus = Object.assign({}, root.rawStatus, {
+            active_engine: d.active_engine,
+            resolved_engine: d.resolved_engine,
+            active_model: d.active_model || "",
+            active_provider: d.active_provider || ""
+          })
+          if (d.resolved_engine === "hermes" && (!root.modelProviders || root.modelProviders.length === 0))
+            root.refresh()
+          return
+        }
+      } catch (e) {}
+      root.refresh()
+    })
   }
   function setModelFromValue(v) {
     var s = String(v || "")
     var i = s.indexOf("|")
     if (i <= 0) return
-    root.runBackend(["set-model", s.substring(i + 1), "--provider", s.substring(0, i)], function () { root.refresh() })
+    root.runBackend(["set-model", s.substring(i + 1), "--provider", s.substring(0, i)], function (out) {
+      try {
+        var d = JSON.parse(out || "{}")
+        if (d && d.ok) {
+          root.rawStatus = Object.assign({}, root.rawStatus, {
+            active_model: d.model || "",
+            active_provider: d.provider || ""
+          })
+          return
+        }
+      } catch (e) {}
+      root.refresh()
+    })
   }
   function makeOmarchyDefault(agent) {
     if (!agent) return
@@ -526,7 +589,8 @@ Panel {
     id: expiryTick
     interval: 30000
     repeat: true
-    running: true
+    running: root.hasPendingPermissionCandidate
+    onRunningChanged: if (running) root.nowTick = Date.now()
     onTriggered: root.nowTick = Date.now()
   }
   Timer {
@@ -549,7 +613,7 @@ Panel {
   }
 
   SequentialAnimation on pulseOpacity {
-    running: root.rawStatus.state === "working"
+    running: root.rawStatus.state === "working" && (root.opened || root.showStatusInBar)
     loops: Animation.Infinite
     NumberAnimation { to: 0.35; duration: 700; easing.type: Easing.InOutQuad }
     NumberAnimation { to: 1.0; duration: 700; easing.type: Easing.InOutQuad }
@@ -607,10 +671,8 @@ Panel {
         var d = JSON.parse(raw)
         if (d && Array.isArray(d.messages)) {
           var h = root.clampHistory(d)
-          var changed = !root.historyData || h.rev !== root.historyRev || h.messages.length !== ((root.historyData.messages || []).length)
-          root.historyData = h
-          root.historyRev = h.rev || 0
-          if (changed) Qt.callLater(root.scrollChatToEnd)
+          if (root.applyHistoryIfChanged(h))
+            Qt.callLater(root.scrollChatToEnd)
         }
       } catch (e) {}
     }
@@ -623,10 +685,12 @@ Panel {
       id: runnerProc
       property string stdinPayload: ""
       property var doneCb: null
+      property bool finished: false
       property int timeoutMs: 300000
       workingDirectory: root.pluginDir
       function finishRun(out) {
-        if (!runnerProc.doneCb) return
+        if (runnerProc.finished) return
+        runnerProc.finished = true
         var cb = runnerProc.doneCb
         runnerProc.doneCb = null
         Qt.callLater(function () { if (cb) cb(out); runnerProc.destroy() })
@@ -1086,16 +1150,18 @@ Panel {
                       readonly property real bubbleWidth: Math.min(maxBubbleWidth,
                         Math.max(Style.space(56), Math.ceil(measureText.implicitWidth) + Style.space(24)))
                       width: chatCol.width
-                      height: msgCol.implicitHeight + (approvalCard.visible ? approvalCard.height + Style.space(4) : 0)
+                      height: msgCol.implicitHeight + (approvalLoader.active && approvalLoader.item ? approvalLoader.item.height + Style.space(4) : 0)
 
                       // Natural single-line width hint for the user bubble only;
                       // assistant turns stay flat and full-width for readable prose.
                       Text {
                         id: measureText
                         visible: false
-                        text: msgDelegate.bodyText.length > 600
-                          ? msgDelegate.bodyText.slice(0, 600)
-                          : msgDelegate.bodyText
+                        text: msgDelegate.isUser
+                          ? (msgDelegate.bodyText.length > 600
+                            ? msgDelegate.bodyText.slice(0, 600)
+                            : msgDelegate.bodyText)
+                          : ""
                         textFormat: Text.PlainText
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.body
@@ -1198,118 +1264,124 @@ Panel {
                         }
                       }
 
-                      // Sandbox approval card
-                      BorderSurface {
-                        id: approvalCard
-                        visible: modelData.sandbox_request === true
+                      // Sandbox approval card (lazy: only instantiated for request turns)
+                      Loader {
+                        id: approvalLoader
+                        active: modelData.sandbox_request === true
                         y: msgCol.implicitHeight + Style.space(4)
                         width: Math.min(msgDelegate.width, Style.space(460))
-                        radius: Style.space(10)
-                        color: root.alpha(root.warning, 0.08)
-                        borderSpec: Border.controlSpec("normal", root.warning, root.accent)
-                        implicitHeight: approvalCol.implicitHeight + Style.space(16)
-                        height: implicitHeight
+                        sourceComponent: Component {
+                          BorderSurface {
+                            id: approvalCard
+                            width: approvalLoader.width
+                            radius: Style.space(10)
+                            color: root.alpha(root.warning, 0.08)
+                            borderSpec: Border.controlSpec("normal", root.warning, root.accent)
+                            implicitHeight: approvalCol.implicitHeight + Style.space(16)
+                            height: implicitHeight
 
-                        ColumnLayout {
-                          id: approvalCol
-                          anchors.left: parent.left
-                          anchors.right: parent.right
-                          anchors.top: parent.top
-                          anchors.margins: Style.space(8)
-                          spacing: Style.space(5)
+                            ColumnLayout {
+                              id: approvalCol
+                              anchors.left: parent.left
+                              anchors.right: parent.right
+                              anchors.top: parent.top
+                              anchors.margins: Style.space(8)
+                              spacing: Style.space(5)
 
-                          Text {
-                            textFormat: Text.PlainText
-                            text: (modelData.sandbox_mode === true)
-                              ? "Sandbox write permission requested"
-                              : (modelData.sandbox_mode === false)
-                                ? "Write permission requested"
-                                : "Permission requested"
-                            color: root.warning
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.font.body
-                            font.bold: true
-                            Layout.fillWidth: true
-                          }
-                          Text {
-                            visible: !!modelData.sandbox_scope
-                            text: modelData.sandbox_scope || ""
-                            textFormat: Text.PlainText
-                            wrapMode: Text.Wrap
-                            color: root.foreground
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.space(10)
-                            Layout.fillWidth: true
-                          }
-                          Text {
-                            text: ((modelData.sandbox_mode === true)
-                              ? "Writes are blocked while Sandbox Mode is active. "
-                              : (modelData.sandbox_mode === false)
-                                ? "Sandbox Mode is off; the engine's own gate refused this write. "
-                                : "This card does not record which sandbox mode was in force. ")
-                              + "Approving starts ONE unrestricted run scoped only by the proposal above. Verify every path and command yourself."
-                            textFormat: Text.PlainText
-                            wrapMode: Text.Wrap
-                            color: root.foreground
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.space(10)
-                            Layout.fillWidth: true
-                          }
-                          RowLayout {
-                            Layout.fillWidth: true
-                            spacing: Style.space(6)
+                              Text {
+                                textFormat: Text.PlainText
+                                text: (modelData.sandbox_mode === true)
+                                  ? "Sandbox write permission requested"
+                                  : (modelData.sandbox_mode === false)
+                                    ? "Write permission requested"
+                                    : "Permission requested"
+                                color: root.warning
+                                font.family: root.fontFamily
+                                font.pixelSize: Style.font.body
+                                font.bold: true
+                                Layout.fillWidth: true
+                              }
+                              Text {
+                                visible: !!modelData.sandbox_scope
+                                text: modelData.sandbox_scope || ""
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                color: root.foreground
+                                font.family: root.fontFamily
+                                font.pixelSize: Style.space(10)
+                                Layout.fillWidth: true
+                              }
+                              Text {
+                                text: ((modelData.sandbox_mode === true)
+                                  ? "Writes are blocked while Sandbox Mode is active. "
+                                  : (modelData.sandbox_mode === false)
+                                    ? "Sandbox Mode is off; the engine's own gate refused this write. "
+                                    : "This card does not record which sandbox mode was in force. ")
+                                  + "Approving starts ONE unrestricted run scoped only by the proposal above. Verify every path and command yourself."
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                color: root.foreground
+                                font.family: root.fontFamily
+                                font.pixelSize: Style.space(10)
+                                Layout.fillWidth: true
+                              }
+                              RowLayout {
+                                Layout.fillWidth: true
+                                spacing: Style.space(6)
 
-                            Button {
-                              visible: root.cardIsApprovable(modelData)
-                              iconText: "󰄬"
-                              text: (modelData.sandbox_mode === true) ? "Approve & bypass sandbox" : "Approve & run once"
-                              selected: true
-                              implicitHeight: Style.space(28)
-                              fontSize: Style.space(10)
-                              enabled: !root.isProcessing
-                              onClicked: root.approveSandboxBypass(String(modelData.id || ""))
+                                Button {
+                                  visible: root.cardIsApprovable(modelData)
+                                  iconText: "󰄬"
+                                  text: (modelData.sandbox_mode === true) ? "Approve & bypass sandbox" : "Approve & run once"
+                                  selected: true
+                                  implicitHeight: Style.space(28)
+                                  fontSize: Style.space(10)
+                                  enabled: !root.isProcessing
+                                  onClicked: root.approveSandboxBypass(String(modelData.id || ""))
+                                }
+                                Button {
+                                  visible: !modelData.sandbox_approved_at && !modelData.sandbox_denied_at
+                                  iconText: "󰅖"
+                                  text: (modelData.sandbox_mode === true) ? "Deny (keep sandboxed)" : "Deny"
+                                  implicitHeight: Style.space(28)
+                                  fontSize: Style.space(10)
+                                  enabled: !root.isProcessing
+                                  onClicked: root.denySandboxRequest(String(modelData.id || ""))
+                                }
+                                Item { Layout.fillWidth: true }
+                              }
+                              Text {
+                                visible: !!modelData.sandbox_denied_at
+                                text: "Denied — re-run the task for a fresh card."
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                color: root.dim
+                                font.family: root.fontFamily
+                                font.pixelSize: Style.space(10)
+                                Layout.fillWidth: true
+                              }
+                              Text {
+                                visible: !!modelData.sandbox_approved_at
+                                text: "Approval already used — re-run the task for a fresh card."
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                color: root.dim
+                                font.family: root.fontFamily
+                                font.pixelSize: Style.space(10)
+                                Layout.fillWidth: true
+                              }
+                              Text {
+                                visible: !!modelData.sandbox_request && !modelData.sandbox_approved_at
+                                  && !modelData.sandbox_denied_at && !root.cardIsApprovable(modelData)
+                                text: "This card cannot be approved (incomplete or older than 30 minutes). Re-run the task sandboxed for a fresh card."
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                color: root.warning
+                                font.family: root.fontFamily
+                                font.pixelSize: Style.space(10)
+                                Layout.fillWidth: true
+                              }
                             }
-                            Button {
-                              visible: !modelData.sandbox_approved_at && !modelData.sandbox_denied_at
-                              iconText: "󰅖"
-                              text: (modelData.sandbox_mode === true) ? "Deny (keep sandboxed)" : "Deny"
-                              implicitHeight: Style.space(28)
-                              fontSize: Style.space(10)
-                              enabled: !root.isProcessing
-                              onClicked: root.denySandboxRequest(String(modelData.id || ""))
-                            }
-                            Item { Layout.fillWidth: true }
-                          }
-                          Text {
-                            visible: !!modelData.sandbox_denied_at
-                            text: "Denied — re-run the task for a fresh card."
-                            textFormat: Text.PlainText
-                            wrapMode: Text.Wrap
-                            color: root.dim
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.space(10)
-                            Layout.fillWidth: true
-                          }
-                          Text {
-                            visible: !!modelData.sandbox_approved_at
-                            text: "Approval already used — re-run the task for a fresh card."
-                            textFormat: Text.PlainText
-                            wrapMode: Text.Wrap
-                            color: root.dim
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.space(10)
-                            Layout.fillWidth: true
-                          }
-                          Text {
-                            visible: !!modelData.sandbox_request && !modelData.sandbox_approved_at
-                              && !modelData.sandbox_denied_at && !root.cardIsApprovable(modelData)
-                            text: "This card cannot be approved (incomplete or older than 30 minutes). Re-run the task sandboxed for a fresh card."
-                            textFormat: Text.PlainText
-                            wrapMode: Text.Wrap
-                            color: root.warning
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.space(10)
-                            Layout.fillWidth: true
                           }
                         }
                       }

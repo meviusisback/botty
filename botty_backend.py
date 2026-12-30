@@ -11,19 +11,11 @@ import os
 import json
 import re
 import time
-import unicodedata
-import glob
 import subprocess
-import traceback
 import shutil
-import sqlite3
 import argparse
 import copy
-import mimetypes
-import hashlib
-import socket
 import fcntl
-import ctypes
 import secrets
 import uuid
 import tempfile
@@ -32,7 +24,7 @@ import threading
 import stat
 import errno
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional
 
 # Base paths
 BOTTY_DATA_DIR = Path.home() / ".local" / "share" / "botty"
@@ -587,6 +579,8 @@ def _rewrite_ignoring_invisibles(line: str, marker: str) -> str:
     "[END APPROVED EXECUTION SCOPE]". Matching happens on the visible skeleton and
     the replacement covers the original span, so the invisible characters go with it.
     """
+    if marker and marker[0] not in line:
+        return line
     while True:
         idx = _visible_indices(line)
         skeleton = "".join(line[i] for i in idx)
@@ -781,14 +775,16 @@ def _scope_lines(text: str) -> list:
     return normalised.split("\n")
 
 
-def _proposal_lines(text: str, token: str = ""):
+def _proposal_lines(text: str, token: str = "", scan=None):
     """The message's lines and the indices of the marker lines that count.
 
     Two independent gates: the marker line must carry this turn's token (the proof
     of authorship) and it must sit in the model's own prose - a marker echoed inside
     a fence, a blockquote or an HTML block is quoted text, whatever it carries.
     """
-    lines, prose, _kinds, gate, _scope = _scan_message(text or "")
+    if scan is None:
+        scan = _scan_message(text or "")
+    lines, prose, _kinds, gate, _scope = scan
     found = [i for i, (line, is_prose) in enumerate(zip(gate, prose))
              if is_prose and _marker_line_carries_token(line, token)]
     return lines, found
@@ -811,9 +807,6 @@ def _has_permission_marker(text: str, token: str = "") -> bool:
     Approve button that starts a --yolo run with an empty mandate, so the marker
     must list actions or say what to do.
     """
-    _lines, found = _proposal_lines(text, token)
-    if not found:
-        return False
     return bool(_permission_scope(text, token))
 
 
@@ -824,7 +817,10 @@ def _permission_scope(text: str, token: str = "", limit: int = 2000) -> str:
     text that followed the marker rode along into a --yolo run. The scope is now
     the marker line plus the proposal block it introduces, capped.
     """
-    lines, found = _proposal_lines(text, token)
+    if not token or not text or _PERMISSION_MARKER not in text:
+        return ""
+    scan = _scan_message(text)
+    _lines, found = _proposal_lines(text, token, scan=scan)
     if not found:
         return ""
     # The SAME lines the marker index was computed on, with inline spans unwrapped (a
@@ -832,7 +828,7 @@ def _permission_scope(text: str, token: str = "", limit: int = 2000) -> str:
     # shifted the index and handed an earlier quoted list to the --yolo run.
     # The LAST proposal: a message may restate the request, and the final one is the
     # model's own conclusion rather than an earlier echo.
-    return _scope_from_index(text, found[-1], limit)
+    return _scope_from_index(text, found[-1], limit, scan=scan)
 
 
 # Bidi and other format controls: Qt applies the Unicode bidi algorithm to
@@ -841,6 +837,21 @@ def _permission_scope(text: str, token: str = "", limit: int = 2000) -> str:
 # "[E\u200eND …]" reassembles into the sentinel once the mark is gone.
 _FORMAT_CONTROLS_CACHE = None
 
+# Precomputed Unicode Cf (plus 00AD/FEFF/180E/034F) and Zs code-point ranges.
+# Avoids scanning all 1,114,112 code points (~145 ms) in every CLI subprocess.
+_DROP_CODEPOINT_RANGES = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x0600, 0x0605), (0x061C, 0x061C),
+    (0x06DD, 0x06DD), (0x070F, 0x070F), (0x0890, 0x0891), (0x08E2, 0x08E2),
+    (0x180E, 0x180E), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064),
+    (0x2066, 0x206F), (0xFEFF, 0xFEFF), (0xFFF9, 0xFFFB), (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD), (0x13430, 0x1343F), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001), (0xE0020, 0xE007F),
+)
+_SPACE_CODEPOINT_RANGES = (
+    (0x0020, 0x0020), (0x00A0, 0x00A0), (0x1680, 0x1680), (0x2000, 0x200A),
+    (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000),
+)
+
 
 def _format_controls():
     """Every character that must not survive inside a scope line.
@@ -848,25 +859,26 @@ def _format_controls():
     A hand-picked bidi list missed U+200B, U+00AD, U+2060 and U+FEFF, so
     "[E\u200bND APPROVED EXECUTION SCOPE]" reached the prompt intact. Every
     zero-width/format character (category Cf) is dropped, and every space-like one
-    is folded to a plain space. Built once, on first use: the table is only needed
-    when a scope is derived.
+    is folded to a plain space. Built once from precomputed ranges (verified in tests).
     """
     global _FORMAT_CONTROLS_CACHE
     if _FORMAT_CONTROLS_CACHE is None:
         table = {}
-        for code in range(0x110000):
-            cat = unicodedata.category(chr(code))
-            if cat == "Cf" or code in (0x00AD, 0xFEFF, 0x180E, 0x034F):
+        for lo, hi in _DROP_CODEPOINT_RANGES:
+            for code in range(lo, hi + 1):
                 table[code] = None
-            elif cat == "Zs":
+        for lo, hi in _SPACE_CODEPOINT_RANGES:
+            for code in range(lo, hi + 1):
                 table[code] = " "
         _FORMAT_CONTROLS_CACHE = table
     return _FORMAT_CONTROLS_CACHE
 
 
-def _scope_from_index(text: str, start: int, limit: int = 2000) -> str:
+def _scope_from_index(text: str, start: int, limit: int = 2000, scan=None) -> str:
     """Build the executable scope around the marker line at ``start``."""
-    _raw, _prose, _kinds, _gate, lines = _scan_message(text or "")
+    if scan is None:
+        scan = _scan_message(text or "")
+    _raw, _prose, _kinds, _gate, lines = scan
     if not (0 <= start < len(lines)):
         return ""
     scope = [lines[start]]
@@ -1092,20 +1104,31 @@ import select as _select
 # used to leave it orphaned — still holding the Hermes session, so every later ask
 # was refused with SESSION_NOT_OWNED. PR_SET_PDEATHSIG ties the DIRECT child's
 # lifetime to this process; grandchildren in that new session are not covered.
-try:
-    if sys.platform.startswith("linux"):
-        try:
-            _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
-        except OSError:  # musl and other libc layouts
-            _LIBC = ctypes.CDLL(None, use_errno=True)
-        _LIBC.prctl.restype = ctypes.c_int
-        _LIBC.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
-                                ctypes.c_ulong, ctypes.c_ulong]
-        _PR_SET_PDEATHSIG = 1
-    else:
+_LIBC_INITIALIZED = False
+_LIBC = None
+_PR_SET_PDEATHSIG = 1
+
+
+def _get_libc():
+    """Lazily load libc for PR_SET_PDEATHSIG (only needed when spawning subprocesses)."""
+    global _LIBC_INITIALIZED, _LIBC
+    if _LIBC_INITIALIZED:
+        return _LIBC
+    _LIBC_INITIALIZED = True
+    try:
+        if sys.platform.startswith("linux"):
+            import ctypes
+            try:
+                libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            except OSError:  # musl and other libc layouts
+                libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl.restype = ctypes.c_int
+            libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                                   ctypes.c_ulong, ctypes.c_ulong]
+            _LIBC = libc
+    except Exception:  # pragma: no cover - no usable libc
         _LIBC = None
-except Exception:  # pragma: no cover - no usable libc
-    _LIBC = None
+    return _LIBC
 
 
 def _child_dies_with_parent(parent_pid: int):
@@ -1116,11 +1139,14 @@ def _child_dies_with_parent(parent_pid: int):
     preexec_fn runs Python between fork() and execve(), so callers must be
     single-threaded at Popen time (the CLI ask path is).
     """
+    libc = _get_libc()
+
     def _apply() -> None:
-        if _LIBC is not None:
+        if libc is not None:
             try:
-                rc = _LIBC.prctl(_PR_SET_PDEATHSIG, int(_signal.SIGKILL), 0, 0, 0)
+                rc = libc.prctl(_PR_SET_PDEATHSIG, int(_signal.SIGKILL), 0, 0, 0)
                 if rc != 0:
+                    import ctypes
                     append_botty_log(
                         f"PDEATHSIG: prctl failed (errno={ctypes.get_errno()}); "
                         "engine child may be orphaned if the wrapper is killed"
@@ -1672,6 +1698,7 @@ def inspect_file(filepath: str) -> Dict[str, Any]:
         size_str = f"{size_bytes / 1024:.1f} KB"
 
     ext = p.suffix.lower().lstrip(".")
+    import mimetypes
     mime, _ = mimetypes.guess_type(str(p))
     mime = mime or "application/octet-stream"
 
@@ -1824,7 +1851,8 @@ def hermes_approval_enforcement() -> Dict[str, Any]:
     try:
         import yaml  # optional: Hermes ships it, but never require it
 
-        doc = yaml.safe_load(text) or {}
+        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        doc = yaml.load(text, Loader=loader) or {}
         approvals = doc.get("approvals") if isinstance(doc, dict) else None
         parsed_ok = isinstance(approvals, dict)
         if approvals is None and isinstance(doc, dict):
@@ -2135,9 +2163,13 @@ def set_active_engine(engine: str) -> Dict[str, Any]:
     return {"ok": True, "active_engine": engine, "resolved_engine": resolve_engine(engine),
             "active_model": current_model.get("model", ""), "active_provider": current_model.get("provider", "")}
 
-def get_agent_engines() -> Dict[str, Any]:
-    current_engine = get_active_engine()
-    resolved = resolve_engine(OMARCHY_DEFAULT_ENGINE_ID)
+def get_agent_engines(cfg: Optional[Dict[str, Any]] = None,
+                      omarchy_default: Optional[str] = None) -> Dict[str, Any]:
+    current_engine = get_active_engine(cfg)
+    if omarchy_default is None:
+        omarchy_default = get_omarchy_default_agent() or ""
+    resolved = OMARCHY_AGENT_TO_ENGINE.get(omarchy_default, "hermes")
+    active_resolved = resolved if current_engine == OMARCHY_DEFAULT_ENGINE_ID else current_engine
     engines = [
         {
             "id": OMARCHY_DEFAULT_ENGINE_ID,
@@ -2158,8 +2190,8 @@ def get_agent_engines() -> Dict[str, Any]:
     return {
         "ok": True,
         "active_engine": current_engine,
-        "omarchy_default_agent": get_omarchy_default_agent() or "",
-        "resolved_engine": resolve_engine(current_engine),
+        "omarchy_default_agent": omarchy_default,
+        "resolved_engine": active_resolved,
         "engines": engines
     }
 
@@ -2242,7 +2274,8 @@ def _config_model_roundtrip_problem(content: str, model_id: str,
     except Exception:
         return ""  # no parser installed: the quoting rules are all there is
     try:
-        doc = yaml.safe_load(content) or {}
+        loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        doc = yaml.load(content, Loader=loader) or {}
     except Exception as e:
         return f"it does not parse ({str(e).splitlines()[0]})"
     model = doc.get("model") if isinstance(doc, dict) else None
@@ -2339,11 +2372,22 @@ def get_active_model_for_engine(engine: Optional[str] = None,
             "provider": fallback.get("provider", "opencode-go")}
 
 
-def get_status(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def get_status(cfg: Optional[Dict[str, Any]] = None,
+               memories_count: Optional[int] = None,
+               skills_count: Optional[int] = None,
+               omarchy_default: Optional[str] = None,
+               resolved_engine: Optional[str] = None,
+               active_model: Optional[Dict[str, str]] = None,
+               enforcement: Optional[str] = None) -> Dict[str, Any]:
     """Compact status read. Read-only in the common case; one config load."""
     cfg = cfg if cfg is not None else get_config()
     active_eng = cfg.get("agent_engine", OMARCHY_DEFAULT_ENGINE_ID)
-    active_m = get_active_model_for_engine(active_eng, cfg)
+    if omarchy_default is None:
+        omarchy_default = get_omarchy_default_agent() or ""
+    if resolved_engine is None:
+        resolved_engine = (OMARCHY_AGENT_TO_ENGINE.get(omarchy_default, "hermes")
+                           if active_eng == OMARCHY_DEFAULT_ENGINE_ID else active_eng)
+    active_m = active_model if active_model is not None else get_active_model_for_engine(resolved_engine, cfg)
     status = load_json_file(STATUS_FILE, {})
     if not isinstance(status, dict):
         status = {}
@@ -2353,20 +2397,23 @@ def get_status(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     status.setdefault("last_query", "")
     status.setdefault("last_error", "")
     status["active_engine"] = active_eng
-    status["resolved_engine"] = resolve_engine(active_eng)
+    status["resolved_engine"] = resolved_engine
     status["active_model"] = active_m.get("model", "")
     status["active_provider"] = active_m.get("provider", "")
     status["hermes_profile"] = effective_hermes_profile() or "default"
-    status["omarchy_default_agent"] = get_omarchy_default_agent() or ""
+    status["omarchy_default_agent"] = omarchy_default
     status["sandbox_mode"] = bool(cfg.get("sandbox_mode", True))
     status["request_timeout_seconds"] = get_request_timeout_seconds(cfg)
     notif = cfg.get("notifications")
     if isinstance(notif, dict):
         status["notifications"] = notif
-    status["memory_count"] = count_memories()
-    status["skills_count"] = count_skills()
-    status["hermes_enforcement"] = (hermes_approval_enforcement().get("effective", "enforced")
-                                    if status["sandbox_mode"] else "off")
+    status["memory_count"] = memories_count if memories_count is not None else count_memories()
+    status["skills_count"] = skills_count if skills_count is not None else count_skills()
+    status["hermes_enforcement"] = (
+        enforcement if enforcement is not None else
+        (hermes_approval_enforcement().get("effective", "enforced")
+         if status["sandbox_mode"] else "off")
+    )
     if LOCK_FILE.exists() and _ask_live():
         status["state"] = "working"
         status["has_active_work"] = True
@@ -2387,7 +2434,10 @@ def get_status(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 @_synchronized
 def set_status(state: str, headline: str = "", last_query: str = "",
                last_error: str = "") -> None:
-    current = get_status()
+    current = load_json_file(STATUS_FILE, {})
+    if not isinstance(current, dict):
+        current = {}
+    current["ok"] = True
     current["state"] = state
     current["has_active_work"] = (state == "working")
     if headline:
@@ -2411,10 +2461,11 @@ def _read_memory_entries(path: Path) -> List[str]:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_MEMORY_FILE_BYTES:
             return []
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
         chunks = []
         total = 0
         while total <= MAX_MEMORY_FILE_BYTES:
@@ -2503,6 +2554,7 @@ def hypr_ipc_query(cmd: str) -> Any:
     
     if sock_path and os.path.exists(sock_path):
         try:
+            import socket
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(1.0)
             s.connect(sock_path)
@@ -2616,17 +2668,27 @@ def get_targeted_situation_context() -> Dict[str, Any]:
             if is_active and cwd:
                 primary_cwd = cwd
 
-            # Check Git
+            # Check Git (single subprocess instead of separate branch + status calls)
             if cwd and (Path(cwd) / ".git").exists():
                 try:
                     git_safe = ["git", "-C", cwd, "-c", "core.fsmonitor=false",
                                 "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat"]
-                    r_br = subprocess.run(git_safe + ["branch", "--show-current"],
+                    r_st = subprocess.run(git_safe + ["status", "--short", "--branch"],
                                           capture_output=True, text=True, timeout=0.5)
-                    r_st = subprocess.run(git_safe + ["status", "--short"],
-                                          capture_output=True, text=True, timeout=0.5)
-                    br = r_br.stdout.strip() or "detached"
-                    st_lines = [l for l in r_st.stdout.strip().splitlines() if l.strip()]
+                    raw_lines = r_st.stdout.splitlines()
+                    br = "detached"
+                    st_lines = []
+                    if raw_lines and raw_lines[0].startswith("## "):
+                        hdr = raw_lines[0][3:].strip()
+                        if hdr.startswith("No commits yet on "):
+                            br = hdr[len("No commits yet on "):].split("...")[0].strip() or "detached"
+                        elif hdr.startswith("HEAD (no branch)"):
+                            br = "detached"
+                        else:
+                            br = hdr.split("...")[0].strip() or "detached"
+                        st_lines = [l for l in raw_lines[1:] if l.strip()]
+                    else:
+                        st_lines = [l for l in raw_lines if l.strip()]
                     git_data = {
                         "branch": br,
                         "changed_count": len(st_lines),
@@ -2767,15 +2829,10 @@ def capture_screen(mode: str = "activewindow") -> Dict[str, Any]:
     timestamp = int(time.time() * 1000)
     capture_path = SCREENSHOT_DIR / f"capture_{timestamp}.png"
     
-    active_win_info: Dict[str, Any] = {}
+    active_win_info = hypr_ipc_query("j/activewindow") or {}
+    if not isinstance(active_win_info, dict):
+        active_win_info = {}
     geometry = None
-
-    try:
-        res = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=3)
-        if res.returncode == 0 and res.stdout.strip():
-            active_win_info = json.loads(res.stdout)
-    except Exception:
-        pass
 
     if mode == "activewindow" and active_win_info and "at" in active_win_info and "size" in active_win_info:
         at = active_win_info["at"]
@@ -2895,6 +2952,7 @@ def hermes_session_has_preamble(session_name: str = HERMES_SESSION_NAME, lookbac
     the preamble anyway — losing the directive is worse than a few hundred tokens.
     """
     try:
+        import sqlite3
         state_db = _effective_hermes_state_db()
         if not state_db.exists():
             return False
@@ -2971,7 +3029,7 @@ def build_mode_line(is_sandboxed: bool, approved: bool = False, token: str = "")
 
 
 def build_sandbox_directive(is_sandboxed: bool, approved_run: bool = False,
-                            token: str = "") -> str:
+                            token: str = "", enforcement_state: Optional[str] = None) -> str:
     """The write-policy directive for one turn.
 
     Three states, three texts: sandboxed, the card-approved bypass, and Sandbox
@@ -2982,7 +3040,8 @@ def build_sandbox_directive(is_sandboxed: bool, approved_run: bool = False,
     if is_sandboxed:
         enforcement = ""
         try:
-            state = hermes_approval_enforcement().get("effective", "enforced")
+            state = (enforcement_state if enforcement_state is not None
+                     else hermes_approval_enforcement().get("effective", "enforced"))
             if state != "enforced":
                 enforcement = (
                     "\n- CAVEAT: the profile's approval gate is " + state + ", so the engine may\n"
@@ -3089,6 +3148,7 @@ def _load_history_migrated():
         try:
             fresh = load_json_file(HISTORY_FILE, {"session_id": "botty-widget", "messages": []})
             if isinstance(fresh, dict) and _migrate_legacy_card_scope(fresh.get("messages")):
+                _bump_history_rev(fresh)
                 save_json_file(HISTORY_FILE, fresh)
             return fresh
         finally:
@@ -3216,6 +3276,7 @@ def _consume_approved_proposal(approve_id: str) -> bool:
             # user gets the write they just refused.
             return False
         m["sandbox_approved_at"] = int(time.time())
+        _bump_history_rev(hist)
         save_json_file(HISTORY_FILE, hist)
         return True
     return False
@@ -3238,6 +3299,7 @@ def _deny_approved_proposal(approve_id: str) -> bool:
             if m.get("sandbox_denied_at"):
                 return False
             m["sandbox_denied_at"] = int(time.time())
+            _bump_history_rev(hist)
             save_json_file(HISTORY_FILE, hist)
             return True
     return False
@@ -3251,6 +3313,7 @@ def _unclaim_approved_proposal(approve_id: str) -> None:
     for m in msgs:
         if isinstance(m, dict) and str(m.get("id", "")) == str(approve_id):
             m.pop("sandbox_approved_at", None)
+            _bump_history_rev(hist)
             save_json_file(HISTORY_FILE, hist)
             return
 
@@ -3524,8 +3587,11 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     # approved anything). They must not share a directive that claims an
     # approval, which is what the model would otherwise read.
     approved_run = bool(approved_scope)
+    enforcement_state = (hermes_approval_enforcement().get("effective", "unknown")
+                         if is_sandboxed else "off")
 
-    sandbox_directive = build_sandbox_directive(is_sandboxed, approved_run)
+    sandbox_directive = build_sandbox_directive(
+        is_sandboxed, approved_run, enforcement_state=enforcement_state)
 
     BOTTY_AGENT_DIRECTIVE = (
         "You are acting as Botty, the friendly and capable AI desktop agent on this Omarchy Linux workstation. "
@@ -3656,7 +3722,6 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
         _release_ask_lock()
         return _ask_refused(err_msg, engine=engine, model=selected_model)
     if is_sandboxed and engine == "hermes":
-        enforcement_state = hermes_approval_enforcement().get("effective", "unknown")
         if enforcement_state != "enforced":
             err_msg = (
                 "Sandboxed mode is not technically enforced: the Hermes approval gate "
@@ -3924,9 +3989,8 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
         # model's own prose - _has_permission_marker strips fenced, HTML and
         # blockquoted regions itself, so a model repeating its own envelope inside
         # a code block mints nothing.
-        is_permission_required = _has_permission_marker(cleaned_response, approval_token)
-        _minted_scope = (_permission_scope(cleaned_response, approval_token)
-                         if is_permission_required else "")
+        _minted_scope = _permission_scope(cleaned_response, approval_token) if approval_token else ""
+        is_permission_required = bool(_minted_scope)
         add_history_message("assistant", cleaned_response,
                             model=selected_model, engine=engine,
                             sandbox_request=is_permission_required,
@@ -4004,6 +4068,7 @@ def ask(query: str, image_path: Optional[str] = None, file_path: Optional[str] =
     try:
         return _ask_body(*args)
     except Exception as exc:  # noqa: BLE001 - deliberate catch-all at the boundary
+        import traceback
         detail = f"{type(exc).__name__}: {exc}"
         # W6: without the stack this is visible but undiagnosable.
         append_botty_log(f"ERROR: ask() raised {detail}\n{traceback.format_exc()}")
@@ -4055,10 +4120,13 @@ def _hermes_subscription_provider_ids() -> set:
     return ids
 
 
-def get_dynamic_engine_models(engine_name: Optional[str] = None) -> Dict[str, Any]:
+def get_dynamic_engine_models(engine_name: Optional[str] = None,
+                              cfg: Optional[Dict[str, Any]] = None,
+                              active_model: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Provider/model catalog for Hermes (other agents use their own defaults)."""
-    engine = resolve_engine(engine_name or get_active_engine())
-    active_m = get_active_model_for_engine(engine)
+    cfg = cfg if cfg is not None else get_config()
+    engine = resolve_engine(engine_name or get_active_engine(cfg))
+    active_m = active_model if active_model is not None else get_active_model_for_engine(engine, cfg)
     if engine != "hermes":
         return {"ok": True, "engine": engine, "active_engine": engine,
                 "active_model": "", "active_provider": "", "providers": []}
@@ -4386,8 +4454,21 @@ def get_clipboard_image() -> Dict[str, Any]:
 def get_snapshot() -> Dict[str, Any]:
     """One call for everything the widget renders on open or after a change."""
     cfg = get_config()
-    status = get_status(cfg)
     active_engine = cfg.get("agent_engine", OMARCHY_DEFAULT_ENGINE_ID)
+    omarchy_default = get_omarchy_default_agent() or ""
+    resolved_engine = (OMARCHY_AGENT_TO_ENGINE.get(omarchy_default, "hermes")
+                       if active_engine == OMARCHY_DEFAULT_ENGINE_ID else active_engine)
+    active_m = get_active_model_for_engine(resolved_engine, cfg)
+    memories = get_memories().get("memories", [])
+    skills = get_skills().get("skills", [])
+    status = get_status(
+        cfg,
+        memories_count=len(memories),
+        skills_count=len(skills),
+        omarchy_default=omarchy_default,
+        resolved_engine=resolved_engine,
+        active_model=active_m,
+    )
     return {
         "ok": True,
         "status": status,
@@ -4396,10 +4477,10 @@ def get_snapshot() -> Dict[str, Any]:
             "sandbox_mode": bool(cfg.get("sandbox_mode", True)),
             "notifications": get_notification_config(cfg),
         },
-        "engines": get_agent_engines().get("engines", []),
-        "models": get_dynamic_engine_models(active_engine),
-        "memories": get_memories().get("memories", []),
-        "skills": get_skills().get("skills", []),
+        "engines": get_agent_engines(cfg=cfg, omarchy_default=omarchy_default).get("engines", []),
+        "models": get_dynamic_engine_models(resolved_engine, cfg=cfg, active_model=active_m),
+        "memories": memories,
+        "skills": skills,
         "history": get_history().get("history", {}),
     }
 

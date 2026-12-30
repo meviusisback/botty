@@ -324,6 +324,40 @@ class TestAskAndSandbox(Base):
         self.assertIn("-p", calls[0]["cmd"])
         self.assertNotIn("-p", calls[1]["cmd"])
 
+    def test_retry_refused_when_default_profile_weakens_sandbox(self):
+        self.install_botty_profile()
+        (self.hermes / "config.yaml").write_text(
+            "approvals:\n  mode: off\n", encoding="utf-8")
+        dead = {"ok": False, "returncode": 2, "stdout": "",
+                "stderr": "Error: Profile 'botty' does not exist. Create it with: hermes profile create botty",
+                "timed_out": False, "output_truncated": False, "error": None, "spawned": True}
+        res, calls = self.ask_fake([dead, OK])
+        self.assertFalse(res["ok"])
+        self.assertIn("not technically enforced", res["error"])
+        self.assertIn("default profile", res["error"])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("-p", calls[0]["cmd"])
+
+    def test_generic_profile_error_after_spawn_never_replays(self):
+        self.install_botty_profile()
+        failed = {"ok": False, "returncode": 2, "stdout": "",
+                  "stderr": "Error: tool failed while loading profile notes",
+                  "timed_out": False, "output_truncated": False, "error": None, "spawned": True}
+        res, calls = self.ask_fake([failed, OK])
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(calls), 1)
+
+    def test_enforcement_rechecks_profile_cmd_actually_selects(self):
+        self.install_botty_profile()
+        (self.hermes / "config.yaml").write_text(
+            "approvals:\n  mode: off\n", encoding="utf-8")
+        with mock.patch.object(b, "hermes_profile_args", return_value=[]):
+            res, calls = self.ask_fake([OK])
+        self.assertFalse(res["ok"])
+        self.assertIn("not technically enforced", res["error"])
+        self.assertIn("effective profile", res["error"])
+        self.assertEqual(calls, [])
+
     def test_output_or_timeout_never_replays(self):
         self.install_botty_profile()
         partial = dict(OK, ok=False, returncode=-9, stdout="partial", stderr="")

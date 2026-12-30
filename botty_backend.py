@@ -325,8 +325,21 @@ def _effective_hermes_state_db() -> Path:
     return HERMES_STATE_DB if botty_profile_exists() else HERMES_DIR / "state.db"
 
 
+def _hermes_config_file_for_profile(profile: Optional[str]) -> Path:
+    """Config file of a Hermes profile: "botty", or None for the default profile."""
+    return HERMES_CONFIG_FILE if profile == "botty" else HERMES_DIR / "config.yaml"
+
+
+def _hermes_config_file_for_argv(argv: List[str]) -> Path:
+    """Config file of the Hermes profile an argv actually selects."""
+    for i, token in enumerate(argv):
+        if token in ("-p", "--profile") and i + 1 < len(argv):
+            return _hermes_config_file_for_profile(argv[i + 1])
+    return _hermes_config_file_for_profile(None)
+
+
 def _effective_hermes_config_file() -> Path:
-    return HERMES_CONFIG_FILE if botty_profile_exists() else HERMES_DIR / "config.yaml"
+    return _hermes_config_file_for_profile(effective_hermes_profile())
 
 
 def _effective_hermes_memory_dir() -> Path:
@@ -354,20 +367,37 @@ def strip_hermes_profile_args(argv: List[str]) -> List[str]:
     return out
 
 
-def _hermes_profile_failure(run: Dict[str, Any]) -> bool:
-    """True when a hermes run failed before starting on the botty profile.
+# The only spawned-process failure that proves Hermes exited during startup
+# profile resolution, before any command, LLM call or tool could run:
+# hermes_cli/main.py::_apply_profile_override prints these and exits 1.
+_HERMES_PROFILE_STARTUP_ERROR = re.compile(
+    r"(?im)^\s*error:\s*(?:"
+    r"profile\s+['\"]?botty['\"]?\s+(?:does not exist|not found)"
+    r"|profile override failed\b"
+    r")"
+)
 
-    Only startup-class failures qualify — the process never spawned, or Hermes
-    complained about the profile before producing output. A timeout, signal kill
-    or any run with stdout may have executed tools and must never be replayed.
+
+def _hermes_profile_failure(run: Dict[str, Any]) -> bool:
+    """True only when the botty-profile launch provably performed no actions.
+
+    A process that never spawned performed nothing. A spawned process qualifies
+    only for Hermes's own pre-dispatch profile-resolution error: empty stdout,
+    no wrapper error, positive exit code and that exact startup message, which
+    _apply_profile_override prints immediately before sys.exit(1) — no command
+    dispatch, LLM call or tool can have run. Timeouts, signal kills, generic
+    output mentioning "profile", and any run with stdout may have executed
+    tools and must never be replayed.
     """
-    if run.get("stdout") or run.get("timed_out"):
-        return False
-    if not run.get("spawned"):
+    if run.get("spawned") is not True:
         return True
-    text = ((run.get("stderr") or "") + (run.get("stdout") or "")
-            + (run.get("error") or "")).lower()
-    return "profile" in text
+    if run.get("timed_out") or run.get("stdout") or run.get("error"):
+        return False
+    rc = run.get("returncode")
+    if not isinstance(rc, int) or rc <= 0:
+        return False
+    stderr = str(run.get("stderr") or "")
+    return bool(_HERMES_PROFILE_STARTUP_ERROR.search(stderr))
 
 
 def hermes_session_exists(name: str) -> bool:
@@ -1810,7 +1840,7 @@ def get_sandbox_mode(cfg: Optional[Dict[str, Any]] = None) -> bool:
     cfg = cfg if cfg is not None else get_config()
     return bool(cfg.get("sandbox_mode", True))
 
-def hermes_approval_enforcement() -> Dict[str, Any]:
+def hermes_approval_enforcement(config_file: Optional[Path] = None) -> Dict[str, Any]:
     """Honest enforcement check for the Hermes engine.
 
     Sandboxed runs no longer pass --yolo, so technical enforcement relies on the
@@ -1818,7 +1848,8 @@ def hermes_approval_enforcement() -> Dict[str, Any]:
     dangerous commands (approvals.single_query_mode, default 'deny'). If the user's
     botty profile config explicitly sets single_query_mode: approve, mode: off, or a
     broad command allowlist, that default is weakened and Botty must say so instead
-    of implying a boundary it cannot enforce.
+    of implying a boundary it cannot enforce. ``config_file`` checks a specific
+    profile (used to verify the profile a retry will actually run on).
     """
     result = {
         "hermes_single_query_deny": True,
@@ -1827,7 +1858,8 @@ def hermes_approval_enforcement() -> Dict[str, Any]:
         "effective": "enforced",
     }
     try:
-        config_file = _effective_hermes_config_file()
+        if config_file is None:
+            config_file = _effective_hermes_config_file()
         if not config_file.exists():
             # No profile config → Hermes defaults apply (deny). Nothing to report.
             return result
@@ -3841,6 +3873,24 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
             if provider:
                 cmd.extend(["--provider", provider])
 
+    # Re-check enforcement for the profile this argv actually selects, not the one
+    # detected before prompt assembly: the botty profile can disappear (or its
+    # config change) in between, and Hermes would then run the default profile.
+    if is_sandboxed and engine == "hermes":
+        effective_enforcement_state = hermes_approval_enforcement(
+            _hermes_config_file_for_argv(cmd)).get("effective", "unknown")
+        if effective_enforcement_state != "enforced":
+            _release_ask_lock()
+            try:
+                query_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return _ask_refused(
+                "Sandboxed mode is not technically enforced: the Hermes approval gate "
+                f"on the effective profile is {effective_enforcement_state}. Repair the "
+                "Hermes approvals config, switch Sandbox off, or approve an explicit card run.",
+                engine=engine, model=selected_model)
+
     # Consume the approval here, not when it was resolved: everything in between
     # can still fail (status write, query file, prompt assembly), and a failure
     # there must leave the card usable.
@@ -3878,8 +3928,11 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     # dict, is what decides whether the card may be handed back.
     ran_output = bool(run.get("stdout"))
     # Profile fallback: the botty profile existed at lookup time but Hermes
-    # died on it before producing output (profile removed, process terminated).
-    # Nothing executed yet, so replay the same prompt on the default profile.
+    # exited during startup profile resolution (profile removed/not found).
+    # Nothing could have executed, so replay the same prompt on the default
+    # profile — but only after confirming that profile's approval gate is
+    # enforced too: replaying a sandboxed request onto a weakened default
+    # profile would silently weaken the user-facing sandbox guarantee.
     if (
         engine == "hermes"
         and not ran_output
@@ -3888,6 +3941,20 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     ):
         append_botty_log("HERMES PROFILE botty unavailable; retrying on default profile")
         cmd = strip_hermes_profile_args(cmd)
+        if is_sandboxed:
+            retry_enforcement_state = hermes_approval_enforcement(
+                _hermes_config_file_for_argv(cmd)).get("effective", "unknown")
+            if retry_enforcement_state != "enforced":
+                append_botty_log(
+                    "HERMES PROFILE default retry refused: sandbox enforcement is "
+                    f"{retry_enforcement_state}")
+                if approval_claimed and not ran_output:
+                    _unclaim_approved_proposal(str(approve_id))
+                return _ask_refused(
+                    "Sandboxed mode is not technically enforced: the Hermes approval gate "
+                    f"on the default profile is {retry_enforcement_state}. Repair the "
+                    "Hermes approvals config, switch Sandbox off, or approve an explicit card run.",
+                    engine=engine, model=selected_model)
         try:
             run = run_bounded_process(
                 cmd,

@@ -1406,6 +1406,7 @@ Panel {
                         + Style.space(4) + Math.ceil(filePillMetrics.advanceWidth) + Style.space(4)
                         + Style.space(4) + filePillClose.implicitWidth + Style.space(4),
                         activePills.pillMaxWidth)
+                      Layout.maximumWidth: activePills.pillMaxWidth
                       radius: Style.space(8)
                       color: root.alpha(root.accent, 0.12)
                       border.width: 1
@@ -1476,6 +1477,7 @@ Panel {
                         + Style.space(4) + Math.ceil(screenPillMetrics.advanceWidth) + Style.space(4)
                         + Style.space(4) + screenPillClose.implicitWidth + Style.space(4),
                         activePills.pillMaxWidth)
+                      Layout.maximumWidth: activePills.pillMaxWidth
                       radius: Style.space(8)
                       color: root.alpha(root.accent, 0.12)
                       border.width: 1
@@ -1539,6 +1541,7 @@ Panel {
                         + Style.space(4) + Math.ceil(contextPillMetrics.advanceWidth) + Style.space(4)
                         + Style.space(4) + contextPillClose.implicitWidth + Style.space(4),
                         activePills.pillMaxWidth)
+                      Layout.maximumWidth: activePills.pillMaxWidth
                       radius: Style.space(8)
                       color: root.alpha(root.accent, 0.12)
                       border.width: 1
@@ -1597,6 +1600,8 @@ Panel {
                         }
                       }
                     }
+
+                    Item { Layout.fillWidth: true }
                   }
 
                   // Zone 2: multiline input, auto-growing 1..4 lines then scrolling

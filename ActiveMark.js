@@ -54,3 +54,59 @@ function derive(accent, ink, surface) {
   // which the theme already pairs with its own background.
   return ink
 }
+
+// The quietest ink that still holds `floor` on `surface`: the palette ink
+// mixed toward the surface as far as the floor allows. Resting ghost labels
+// and placeholders recede this way instead of via a fixed alpha, which would
+// fall below 4.5:1 on light themes.
+function mute(ink, surface, floor) {
+  var need = floor || CONTRAST_FLOOR
+  if (!ink || !surface || surface.a < 1) return ink
+  if (contrastRatio(ink, surface) < need) return ink
+  var best = ink
+  for (var step = 1; step <= MIX_STEPS; step++) {
+    var candidate = mix(ink, surface, step / MIX_STEPS)
+    if (contrastRatio(candidate, surface) < need) break
+    best = candidate
+  }
+  return best
+}
+
+// An accent-hued ink that holds `floor` on `surface` (an accent-tinted card).
+// Falls back to `inkOn` when the theme cannot keep the accent hue legible.
+function accentInk(accent, foreground, background, surface, floor) {
+  var need = floor || CONTRAST_FLOOR
+  if (!accent || !surface || surface.a < 1) return foreground
+  var tinted = derive(accent, foreground, surface)
+  if (tinted && contrastRatio(tinted, surface) >= need) return tinted
+  return inkOn(surface, foreground, background, need)
+}
+
+// Ink for a solid filled control (the Send button). The palette foreground
+// and background are already paired with the theme, so the higher-contrast
+// one wins; if neither clears the floor, it walks away from the fill to the
+// black or white endpoint — one of which always clears 4.5:1 — so the glyph
+// stays legible on any accent, light or dark.
+function inkOn(fill, foreground, background, floor) {
+  var need = floor || CONTRAST_FLOOR
+  if (!fill) return foreground || background
+  var ink = foreground
+  var other = background
+  if (!ink || (other && contrastRatio(other, fill) > contrastRatio(ink, fill))) {
+    var swap = ink
+    ink = other
+    other = swap
+  }
+  if (!ink) return fill
+  if (contrastRatio(ink, fill) >= need) return ink
+  // Walk toward whichever endpoint holds more contrast on this fill. One of
+  // black or white always clears 4.5:1, so the walk must reach the floor.
+  var white = Qt.rgba(1, 1, 1, 1)
+  var black = Qt.rgba(0, 0, 0, 1)
+  var toward = contrastRatio(white, fill) >= contrastRatio(black, fill) ? white : black
+  for (var step = 1; step <= MIX_STEPS; step++) {
+    var candidate = mix(ink, toward, step / MIX_STEPS)
+    if (contrastRatio(candidate, fill) >= need) return candidate
+  }
+  return toward
+}

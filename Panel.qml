@@ -27,6 +27,24 @@ Panel {
   readonly property color warning: Commons.Color.warning
   readonly property color barSurface: bar && !bar.transparent && bar.background.a >= 0.99 ? bar.background : "transparent"
   readonly property color activeInk: ActiveMark.derive(accent, barForeground, barSurface)
+  // Composer surface and the inks that hold their contrast floors on it. The
+  // panel surface is the popup card the composer sits on; when a theme makes
+  // it translucent, fall back to the opaque theme background. The focus-lift
+  // surface is the worst case for ink contrast (it moves toward foreground),
+  // so the ink helpers are checked against it.
+  readonly property color panelSurface: (function () {
+    var surface = Commons.Color.popups.background
+    if (surface && (surface.a === undefined || surface.a >= 0.99))
+      return Qt.rgba(surface.r, surface.g, surface.b, 1)
+    return Commons.Color.background
+  })()
+  readonly property color composerSurface: ActiveMark.mix(root.panelSurface, root.foreground, 0.035)
+  readonly property color composerFocusSurface: ActiveMark.mix(root.panelSurface, root.foreground, 0.065)
+  readonly property color activePillSurface: ActiveMark.mix(root.composerFocusSurface, root.accent, 0.15)
+  readonly property color activePillInk: ActiveMark.accentInk(root.accent, root.foreground, Commons.Color.background, root.activePillSurface, 4.5)
+  readonly property color quietLabelInk: ActiveMark.mute(root.foreground, root.composerFocusSurface, 4.5)
+  readonly property color quietIconInk: ActiveMark.mute(root.foreground, root.composerFocusSurface, 3.0)
+  readonly property color sendInk: ActiveMark.inkOn(root.accent, root.foreground, Commons.Color.background, 4.5)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   readonly property string barDisplay: String(root.setting("barDisplay", "Icon"))
@@ -79,6 +97,15 @@ Panel {
   readonly property int maxHistoryMessages: 1000
 
   readonly property bool isProcessing: (rawStatus && rawStatus.state === "working") || askProc.running
+  readonly property bool canSend: !root.isProcessing
+    && (String(root.promptText || "").trim().length > 0
+      || root.attachedFilePath.length > 0
+      || root.screenContextEnabled
+      || root.situationContextEnabled)
+  onIsProcessingChanged: {
+    if (!root.isProcessing && root.opened && root.currentView === "chat" && promptInput)
+      Qt.callLater(root.focusPrompt)
+  }
 
   readonly property var engineOptions: (function () {
     var out = []
@@ -1325,228 +1352,507 @@ Panel {
                 }
               }
 
-              // ── Composer: one integrated surface with an action toolbar ────
-              BorderSurface {
+              // ── Composer: floating card, multiline input, action bar ────────
+              Rectangle {
                 id: promptInputContainer
                 Layout.fillWidth: true
-                radius: Style.cornerRadius
-                color: Style.controlFill(promptInput.activeFocus, promptInput.hovered, root.foreground, root.accent)
-                borderSpec: Border.controlSpec(promptInput.activeFocus ? "focus" : (promptInput.hovered ? "hover-cursor" : "normal"), root.foreground, root.accent)
-                implicitHeight: composerCol.implicitHeight
+                Layout.leftMargin: Style.space(10)
+                Layout.rightMargin: Style.space(10)
+                Layout.bottomMargin: Style.space(10)
+                radius: Math.max(Style.space(14), Style.cornerRadius)
+                color: promptInput.activeFocus ? root.composerFocusSurface
+                  : composerHover.hovered ? ActiveMark.mix(root.panelSurface, root.foreground, 0.05)
+                  : root.composerSurface
+                border.width: 1
+                border.color: promptInput.activeFocus ? root.alpha(root.accent, 0.72)
+                  : composerHover.hovered ? root.alpha(root.foreground, 0.24)
+                  : root.alpha(root.foreground, 0.14)
+                implicitHeight: composerBody.implicitHeight + Style.space(12) + Style.space(10)
+                Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+                Behavior on border.color { ColorAnimation { duration: Style.duration(120) } }
+
+                HoverHandler { id: composerHover }
 
                 ColumnLayout {
-                  id: composerCol
+                  id: composerBody
                   anchors.left: parent.left
                   anchors.right: parent.right
                   anchors.top: parent.top
-                  spacing: 0
+                  anchors.leftMargin: Style.space(14)
+                  anchors.rightMargin: Style.space(14)
+                  anchors.topMargin: Style.space(12)
+                  spacing: Style.space(8)
 
+                  // Zone 1: active attachment / screen / situation context pills
                   RowLayout {
+                    id: activePills
+                    readonly property int activeCount: (root.attachedFilePath.length > 0 ? 1 : 0)
+                      + (root.screenContextEnabled ? 1 : 0)
+                      + (root.situationContextEnabled ? 1 : 0)
+                    readonly property real pillMaxWidth: Math.max(Style.space(96),
+                      (composerBody.width - Style.space(6) * Math.max(0, activeCount - 1)) / Math.max(1, activeCount))
+                    visible: activeCount > 0
                     Layout.fillWidth: true
-                    Layout.preferredHeight: Style.space(30)
-                    Layout.leftMargin: Style.space(6)
-                    Layout.rightMargin: Style.space(6)
-                    Layout.topMargin: Style.space(2)
-                    spacing: Style.space(4)
+                    // Nested RowLayouts otherwise cap their width at their
+                    // implicit content width instead of spanning the card.
+                    Layout.maximumWidth: 100000
+                    spacing: Style.space(6)
 
-                    Repeater {
-                      model: [
-                        { key: "attach", icon: "󰐕", label: "Attach", active: root.attachedFilePath.length > 0 },
-                        { key: "screenshot", icon: "󰄀", label: "Screenshot", active: root.screenContextEnabled },
-                        { key: "context", icon: "󰘦", label: "Context", active: root.situationContextEnabled },
-                        { key: "sandbox", icon: root.sandboxMode ? "󰒃" : "󰒄", label: "Sandbox", active: root.sandboxMode }
-                      ]
-                      delegate: Rectangle {
-                        id: chip
-                        readonly property bool hovered: chipMouse.containsMouse
-                        Layout.preferredHeight: Style.space(26)
-                        Layout.preferredWidth: composerChipRow.implicitWidth + Style.space(18)
-                        implicitHeight: Style.space(26)
-                        radius: Style.space(6)
-                        color: modelData.active
-                          ? Style.selectedFillFor(root.foreground, root.accent)
-                          : (chip.hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
-                        border.width: 1
-                        border.color: modelData.active ? root.accent : root.alpha(root.foreground, 0.22)
-                        scale: chipMouse.pressed ? 0.97 : 1.0
-                        opacity: root.isProcessing ? 0.5 : 1.0
-                        Behavior on color { ColorAnimation { duration: 120 } }
-                        Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                    Rectangle {
+                      id: filePill
+                      visible: root.attachedFilePath.length > 0
+                      Layout.preferredHeight: Style.space(24)
+                      Layout.preferredWidth: Math.min(Style.space(8) + filePillIcon.implicitWidth
+                        + Style.space(4) + Math.ceil(filePillMetrics.advanceWidth) + Style.space(4)
+                        + Style.space(4) + filePillClose.implicitWidth + Style.space(4),
+                        activePills.pillMaxWidth)
+                      Layout.maximumWidth: activePills.pillMaxWidth
+                      radius: Style.space(8)
+                      color: root.alpha(root.accent, 0.12)
+                      border.width: 1
+                      border.color: root.alpha(root.accent, 0.28)
 
-                        RowLayout {
-                          id: composerChipRow
-                          anchors.centerIn: parent
-                          spacing: Style.space(5)
-                          Text {
-                            textFormat: Text.PlainText
-                            text: modelData.icon
-                            color: modelData.active ? root.accent : (chip.hovered ? root.foreground : root.muted)
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.space(12)
-                            scale: chip.hovered ? 1.15 : 1.0
-                            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-                            Behavior on color { ColorAnimation { duration: 120 } }
-                          }
-                          Text {
-                            textFormat: Text.PlainText
-                            text: modelData.label
-                            color: modelData.active ? root.foreground : (chip.hovered ? root.foreground : root.dim)
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.space(10)
-                            font.bold: modelData.active
-                            Behavior on color { ColorAnimation { duration: 120 } }
+                      TextMetrics {
+                        id: filePillMetrics
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        text: (root.attachedFileName || "attachment")
+                          + (root.attachedFileSize ? " · " + root.attachedFileSize : "")
+                      }
+
+                      RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: Style.space(8)
+                        anchors.rightMargin: Style.space(4)
+                        spacing: Style.space(4)
+
+                        Text {
+                          id: filePillIcon
+                          Layout.alignment: Qt.AlignVCenter
+                          textFormat: Text.PlainText
+                          text: root.attachedFileIsImage ? "󰋩" : "󰈙"
+                          color: root.activePillInk
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.body
+                        }
+                        Text {
+                          Layout.alignment: Qt.AlignVCenter
+                          Layout.fillWidth: true
+                          Layout.minimumWidth: 0
+                          textFormat: Text.PlainText
+                          text: (root.attachedFileName || "attachment")
+                            + (root.attachedFileSize ? " · " + root.attachedFileSize : "")
+                          color: root.activePillInk
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                          elide: Text.ElideRight
+                        }
+                        Button {
+                          id: filePillClose
+                          Layout.alignment: Qt.AlignVCenter
+                          implicitWidth: Style.space(16)
+                          implicitHeight: Style.space(16)
+                          horizontalPadding: 0
+                          verticalPadding: 0
+                          radius: Style.space(8)
+                          iconText: "󰅖"
+                          iconSize: Style.space(9)
+                          tooltipText: "Remove attachment"
+                          foreground: root.activePillInk
+                          onClicked: {
+                            root.attachedFilePath = ""
+                            root.attachedFileName = ""
+                            root.attachedFileSize = ""
+                            root.attachedFileIsImage = false
                           }
                         }
+                      }
+                    }
 
-                        MouseArea {
-                          id: chipMouse
-                          anchors.fill: parent
-                          enabled: !root.isProcessing
-                          hoverEnabled: true
-                          acceptedButtons: Qt.LeftButton | Qt.RightButton
-                          cursorShape: Qt.PointingHandCursor
-                          onClicked: function (mouse) {
-                            if (modelData.key === "attach") {
-                              if (mouse.button === Qt.RightButton) root.attachClipboardImage()
-                              else root.pickFile()
-                            } else if (modelData.key === "screenshot") {
-                              root.toggleScreenshot()
-                            } else if (modelData.key === "context") {
-                              root.toggleSituationContext()
-                            } else if (modelData.key === "sandbox") {
-                              root.toggleSandboxMode()
+                    Rectangle {
+                      id: screenPill
+                      visible: root.screenContextEnabled
+                      Layout.preferredHeight: Style.space(24)
+                      Layout.preferredWidth: Math.min(Style.space(8) + screenPillIcon.implicitWidth
+                        + Style.space(4) + Math.ceil(screenPillMetrics.advanceWidth) + Style.space(4)
+                        + Style.space(4) + screenPillClose.implicitWidth + Style.space(4),
+                        activePills.pillMaxWidth)
+                      Layout.maximumWidth: activePills.pillMaxWidth
+                      radius: Style.space(8)
+                      color: root.alpha(root.accent, 0.12)
+                      border.width: 1
+                      border.color: root.alpha(root.accent, 0.28)
+
+                      TextMetrics {
+                        id: screenPillMetrics
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        text: "Screen"
+                      }
+
+                      RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: Style.space(8)
+                        anchors.rightMargin: Style.space(4)
+                        spacing: Style.space(4)
+
+                        Text {
+                          id: screenPillIcon
+                          Layout.alignment: Qt.AlignVCenter
+                          textFormat: Text.PlainText
+                          text: "󰄀"
+                          color: root.activePillInk
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.body
+                        }
+                        Text {
+                          Layout.alignment: Qt.AlignVCenter
+                          Layout.fillWidth: true
+                          Layout.minimumWidth: 0
+                          textFormat: Text.PlainText
+                          text: "Screen"
+                          color: root.activePillInk
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                          elide: Text.ElideRight
+                        }
+                        Button {
+                          id: screenPillClose
+                          Layout.alignment: Qt.AlignVCenter
+                          implicitWidth: Style.space(16)
+                          implicitHeight: Style.space(16)
+                          horizontalPadding: 0
+                          verticalPadding: 0
+                          radius: Style.space(8)
+                          iconText: "󰅖"
+                          iconSize: Style.space(9)
+                          tooltipText: "Remove screenshot"
+                          foreground: root.activePillInk
+                          onClicked: root.screenContextEnabled = false
+                        }
+                      }
+                    }
+
+                    Rectangle {
+                      id: contextPill
+                      visible: root.situationContextEnabled
+                      Layout.preferredHeight: Style.space(24)
+                      Layout.preferredWidth: Math.min(Style.space(8) + contextPillIcon.implicitWidth
+                        + Style.space(4) + Math.ceil(contextPillMetrics.advanceWidth) + Style.space(4)
+                        + Style.space(4) + contextPillClose.implicitWidth + Style.space(4),
+                        activePills.pillMaxWidth)
+                      Layout.maximumWidth: activePills.pillMaxWidth
+                      radius: Style.space(8)
+                      color: root.alpha(root.accent, 0.12)
+                      border.width: 1
+                      border.color: root.alpha(root.accent, 0.28)
+
+                      TextMetrics {
+                        id: contextPillMetrics
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        text: root.situationData
+                          ? Model.formatSituationSummary(root.situationData).title
+                          : "Capturing context…"
+                      }
+
+                      RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: Style.space(8)
+                        anchors.rightMargin: Style.space(4)
+                        spacing: Style.space(4)
+
+                        Text {
+                          id: contextPillIcon
+                          Layout.alignment: Qt.AlignVCenter
+                          textFormat: Text.PlainText
+                          text: "󰅩"
+                          color: root.activePillInk
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.body
+                        }
+                        Text {
+                          Layout.alignment: Qt.AlignVCenter
+                          Layout.fillWidth: true
+                          Layout.minimumWidth: 0
+                          textFormat: Text.PlainText
+                          text: root.situationData
+                            ? Model.formatSituationSummary(root.situationData).title
+                            : "Capturing context…"
+                          color: root.activePillInk
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                          elide: Text.ElideRight
+                        }
+                        Button {
+                          id: contextPillClose
+                          Layout.alignment: Qt.AlignVCenter
+                          implicitWidth: Style.space(16)
+                          implicitHeight: Style.space(16)
+                          horizontalPadding: 0
+                          verticalPadding: 0
+                          radius: Style.space(8)
+                          iconText: "󰅖"
+                          iconSize: Style.space(9)
+                          tooltipText: "Remove context"
+                          foreground: root.activePillInk
+                          onClicked: root.toggleSituationContext(false)
+                        }
+                      }
+                    }
+
+                    Item { Layout.fillWidth: true }
+                  }
+
+                  // Zone 2: multiline input, auto-growing 1..4 lines then scrolling
+                  Item {
+                    id: inputBox
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.min(Style.space(96), Math.max(Style.space(24), promptInput.contentHeight))
+
+                    Flickable {
+                      id: promptFlick
+                      anchors.fill: parent
+                      contentWidth: width
+                      contentHeight: promptInput.height
+                      clip: true
+                      boundsBehavior: Flickable.StopAtBounds
+                      interactive: contentHeight > height
+                      flickableDirection: Flickable.VerticalFlick
+
+                      function keepCursorVisible() {
+                        if (contentHeight <= height) { contentY = 0; return }
+                        var top = promptInput.cursorRectangle.y
+                        var bottom = top + promptInput.cursorRectangle.height
+                        if (top < contentY) contentY = Math.max(0, top - 2)
+                        else if (bottom > contentY + height) contentY = Math.min(contentHeight - height, bottom - height + 2)
+                      }
+
+                      TextEdit {
+                        id: promptInput
+                        width: promptFlick.width
+                        height: Math.max(Style.space(24), contentHeight)
+                        textFormat: TextEdit.PlainText
+                        wrapMode: TextEdit.Wrap
+                        selectByMouse: true
+                        mouseSelectionMode: TextEdit.SelectCharacters
+                        color: root.foreground
+                        selectionColor: Style.selectionFillFor(root.foreground, root.accent)
+                        selectedTextColor: root.foreground
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.body + 1
+                        leftPadding: 0
+                        rightPadding: 0
+                        topPadding: 0
+                        bottomPadding: 0
+                        onTextChanged: root.promptText = text
+                        onCursorRectangleChanged: Qt.callLater(promptFlick.keepCursorVisible)
+
+                        Keys.onPressed: function (event) {
+                          if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                            if (event.modifiers & Qt.ShiftModifier) {
+                              promptInput.insert(promptInput.cursorPosition, "\n")
+                            } else if (!root.isProcessing && root.canSend) {
+                              root.sendQuery(promptInput.text, { screen: root.screenContextEnabled, situation: root.situationContextEnabled })
                             }
+                            event.accepted = true
+                          } else if (event.key === Qt.Key_Escape) {
+                            root.close()
+                            event.accepted = true
+                          } else if (event.key === Qt.Key_PageUp) {
+                            root.scrollChat(-4)
+                            event.accepted = true
+                          } else if (event.key === Qt.Key_PageDown) {
+                            root.scrollChat(4)
+                            event.accepted = true
                           }
                         }
                       }
                     }
 
-                    Item { Layout.fillWidth: true }
-                  }
-
-                  // Active attachments summary
-                  RowLayout {
-                    visible: root.attachedFilePath.length > 0 || root.situationContextEnabled
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Style.space(8)
-                    Layout.rightMargin: Style.space(6)
-                    spacing: Style.space(6)
-
                     Text {
-                      visible: root.attachedFilePath.length > 0
+                      visible: promptInput.text.length === 0
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.top: parent.top
                       textFormat: Text.PlainText
-                      text: (root.attachedFileIsImage ? "󰋩 " : "󰈙 ") + (root.attachedFileName || "attachment")
-                        + (root.attachedFileSize ? " · " + root.attachedFileSize : "")
-                      color: root.dim
+                      text: root.isProcessing ? "Botty is thinking…"
+                        : root.screenContextEnabled ? "Ask about the screen…"
+                        : "Ask Botty…"
+                      color: root.quietLabelInk
                       font.family: root.fontFamily
-                      font.pixelSize: Style.space(9)
+                      font.pixelSize: Style.font.body + 1
                       elide: Text.ElideRight
-                      Layout.fillWidth: true
-                    }
-                    Text {
-                      visible: root.situationContextEnabled
-                      textFormat: Text.PlainText
-                      text: root.situationData
-                        ? Model.formatSituationSummary(root.situationData).title
-                        : "Context capturing…"
-                      color: root.accent
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(9)
-                      elide: Text.ElideRight
-                      Layout.fillWidth: true
-                    }
-                    Button {
-                      visible: root.attachedFilePath.length > 0
-                      iconText: "󰅖"
-                      tooltipText: "Remove attachment"
-                      implicitWidth: Style.space(20)
-                      implicitHeight: Style.space(20)
-                      fontSize: Style.space(9)
-                      onClicked: {
-                        root.attachedFilePath = ""
-                        root.attachedFileName = ""
-                        root.attachedFileSize = ""
-                        root.attachedFileIsImage = false
-                      }
-                    }
-                    Button {
-                      visible: root.situationContextEnabled
-                      iconText: "󰅖"
-                      tooltipText: "Remove context"
-                      implicitWidth: Style.space(20)
-                      implicitHeight: Style.space(20)
-                      fontSize: Style.space(9)
-                      onClicked: root.toggleSituationContext(false)
-                    }
-                    Item { Layout.fillWidth: true }
-                  }
-
-                  // One-line input
-                  TextField {
-                    id: promptInput
-                    Layout.fillWidth: true
-                    Layout.leftMargin: Style.space(6)
-                    Layout.rightMargin: Style.space(6)
-                    Layout.preferredHeight: Style.space(32)
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    color: root.foreground
-                    selectionColor: Style.selectionFillFor(root.foreground, root.accent)
-                    selectedTextColor: root.foreground
-                    placeholderTextColor: Qt.darker(root.foreground, 1.6)
-                    placeholderText: root.isProcessing ? "Botty is thinking…"
-                      : root.screenContextEnabled ? "Ask about the screen… (Enter to send)"
-                      : "Ask Botty… (Enter to send)"
-                    selectByMouse: true
-                    mouseSelectionMode: TextInput.SelectCharacters
-                    leftPadding: Style.spacing.controlPaddingX
-                    rightPadding: Style.spacing.controlPaddingX
-                    background: null
-                    onTextChanged: root.promptText = text
-
-                    Keys.onReturnPressed: function (event) {
-                      if (!root.isProcessing)
-                        root.sendQuery(root.promptText, { screen: root.screenContextEnabled, situation: root.situationContextEnabled })
-                      event.accepted = true
-                    }
-                    Keys.onEnterPressed: function (event) {
-                      if (!root.isProcessing)
-                        root.sendQuery(root.promptText, { screen: root.screenContextEnabled, situation: root.situationContextEnabled })
-                      event.accepted = true
-                    }
-                    Keys.onPressed: function (event) {
-                      if (event.key === Qt.Key_Escape) { root.close(); event.accepted = true }
-                      else if (event.key === Qt.Key_PageUp) { root.scrollChat(-4); event.accepted = true }
-                      else if (event.key === Qt.Key_PageDown) { root.scrollChat(4); event.accepted = true }
                     }
                   }
 
-                  // Footer: sandbox indicator + Send
+                  // Zone 3: borderless bottom action bar
                   RowLayout {
+                    id: composerToolbar
                     Layout.fillWidth: true
                     Layout.preferredHeight: Style.space(30)
-                    Layout.leftMargin: Style.space(6)
-                    Layout.rightMargin: Style.space(6)
-                    Layout.bottomMargin: Style.space(4)
-                    spacing: Style.space(6)
+                    spacing: Style.space(4)
+                    opacity: root.isProcessing ? 0.45 : 1.0
+                    Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
 
-                    Text {
-                      textFormat: Text.PlainText
-                      text: root.sandboxMode ? "Sandbox on" : "Sandbox off"
-                      color: root.sandboxMode ? root.accent : root.muted
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.space(9)
-                    }
-                    Item { Layout.fillWidth: true }
                     Button {
-                      id: sendBtn
-                      iconText: "󰒭"
-                      text: "Send"
-                      enabled: !root.isProcessing
-                      selected: true
+                      id: attachBtn
+                      Layout.alignment: Qt.AlignVCenter
+                      Layout.preferredWidth: Style.space(28)
+                      Layout.preferredHeight: Style.space(28)
+                      implicitWidth: Style.space(28)
                       implicitHeight: Style.space(28)
-                      fontSize: Style.space(10)
-                      onClicked: root.sendQuery(root.promptText, { screen: root.screenContextEnabled, situation: root.situationContextEnabled })
+                      radius: Style.space(8)
+                      horizontalPadding: 0
+                      verticalPadding: 0
+                      iconText: "󰁦"
+                      iconSize: Style.font.icon
+                      tooltipText: "Attach file (right-click: clipboard image)"
+                      enabled: !root.isProcessing
+                      readonly property bool attached: root.attachedFilePath.length > 0
+                      foreground: attached ? root.activePillInk : (attachBtn.hot ? root.foreground : root.quietIconInk)
+                      color: attached ? root.alpha(root.accent, attachBtn.hot ? 0.22 : 0.15)
+                        : attachBtn.hot ? root.alpha(root.foreground, 0.06) : "transparent"
+                      borderSpec: Border.flat(attached ? root.alpha(root.accent, 0.42) : "transparent", attached ? 1 : 0)
+                      onClicked: root.pickFile()
+                      onRightClicked: root.attachClipboardImage()
+                    }
+
+                    Button {
+                      id: screenshotBtn
+                      Layout.alignment: Qt.AlignVCenter
+                      Layout.preferredWidth: Style.space(28)
+                      Layout.preferredHeight: Style.space(28)
+                      implicitWidth: Style.space(28)
+                      implicitHeight: Style.space(28)
+                      radius: Style.space(8)
+                      horizontalPadding: 0
+                      verticalPadding: 0
+                      iconText: "󰄀"
+                      iconSize: Style.font.icon
+                      tooltipText: "Include screenshot"
+                      enabled: !root.isProcessing
+                      readonly property bool shot: root.screenContextEnabled
+                      foreground: shot ? root.activePillInk : (screenshotBtn.hot ? root.foreground : root.quietIconInk)
+                      color: shot ? root.alpha(root.accent, screenshotBtn.hot ? 0.22 : 0.15)
+                        : screenshotBtn.hot ? root.alpha(root.foreground, 0.06) : "transparent"
+                      borderSpec: Border.flat(shot ? root.alpha(root.accent, 0.42) : "transparent", shot ? 1 : 0)
+                      onClicked: root.toggleScreenshot()
+                    }
+
+                    Rectangle {
+                      Layout.alignment: Qt.AlignVCenter
+                      Layout.leftMargin: Style.space(2)
+                      Layout.rightMargin: Style.space(2)
+                      Layout.preferredWidth: 1
+                      Layout.preferredHeight: Style.space(14)
+                      color: root.alpha(root.foreground, 0.14)
+                    }
+
+                    Button {
+                      id: contextBtn
+                      Layout.alignment: Qt.AlignVCenter
+                      implicitHeight: Style.space(26)
+                      radius: Style.space(13)
+                      horizontalPadding: Style.space(9)
+                      verticalPadding: 0
+                      iconText: "󰅩"
+                      iconSize: Style.font.iconSmall
+                      text: "Context"
+                      fontSize: Style.font.bodySmall
+                      tooltipText: "Include active window and workspace context"
+                      enabled: !root.isProcessing
+                      readonly property bool situationOn: root.situationContextEnabled
+                      foreground: situationOn ? root.activePillInk : (contextBtn.hot ? root.foreground : root.quietLabelInk)
+                      color: situationOn ? root.alpha(root.accent, contextBtn.hot ? 0.22 : 0.15)
+                        : contextBtn.hot ? root.alpha(root.foreground, 0.06) : "transparent"
+                      borderSpec: Border.flat(situationOn ? root.alpha(root.accent, 0.42) : "transparent", situationOn ? 1 : 0)
+                      onClicked: root.toggleSituationContext()
+                    }
+
+                    Button {
+                      id: sandboxBtn
+                      Layout.alignment: Qt.AlignVCenter
+                      implicitHeight: Style.space(26)
+                      radius: Style.space(13)
+                      horizontalPadding: Style.space(9)
+                      verticalPadding: 0
+                      iconText: root.sandboxMode ? "󰒃" : "󰒄"
+                      iconSize: Style.font.iconSmall
+                      text: "Sandbox"
+                      fontSize: Style.font.bodySmall
+                      tooltipText: "Sandbox mode: on/off"
+                      enabled: !root.isProcessing
+                      readonly property bool sandboxOn: root.sandboxMode
+                      foreground: sandboxOn ? root.activePillInk : (sandboxBtn.hot ? root.foreground : root.quietLabelInk)
+                      color: sandboxOn ? root.alpha(root.accent, sandboxBtn.hot ? 0.22 : 0.15)
+                        : sandboxBtn.hot ? root.alpha(root.foreground, 0.06) : "transparent"
+                      borderSpec: Border.flat(sandboxOn ? root.alpha(root.accent, 0.42) : "transparent", sandboxOn ? 1 : 0)
+                      onClicked: root.toggleSandboxMode()
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    Rectangle {
+                      id: sendBtn
+                      Layout.alignment: Qt.AlignVCenter
+                      Layout.preferredWidth: Style.space(30)
+                      Layout.preferredHeight: Style.space(30)
+                      implicitWidth: Style.space(30)
+                      implicitHeight: Style.space(30)
+                      radius: Style.space(15)
+                      color: root.canSend ? root.accent : root.alpha(root.foreground, 0.08)
+                      scale: sendMouse.pressed && root.canSend ? 0.94 : 1.0
+                      enabled: root.canSend
+                      Behavior on color { ColorAnimation { duration: Style.duration(100) } }
+                      Behavior on scale { NumberAnimation { duration: Style.duration(100); easing.type: Easing.OutCubic } }
+
+                      Text {
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: root.isProcessing ? "󰑐" : "↑"
+                        color: root.canSend ? root.sendInk : root.quietIconInk
+                        font.family: root.fontFamily
+                        font.pixelSize: root.isProcessing ? Style.font.icon : Style.font.title
+                        font.bold: !root.isProcessing
+                        opacity: root.isProcessing ? root.pulseOpacity : 1.0
+                        Behavior on color { ColorAnimation { duration: Style.duration(100) } }
+                      }
+
+                      MouseArea {
+                        id: sendMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        enabled: sendBtn.enabled
+                        cursorShape: sendBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: {
+                          if (root.canSend)
+                            root.sendQuery(promptInput.text, { screen: root.screenContextEnabled, situation: root.situationContextEnabled })
+                        }
+                      }
+
+                      ToolTip {
+                        visible: sendMouse.containsMouse && sendBtn.enabled
+                        text: "Send (Enter · Shift+Enter for newline)"
+                        delay: 400
+                        padding: 0
+                        background: BorderSurface {
+                          color: Commons.Color.tooltip.background
+                          borderSpec: Border.flat(Commons.Color.tooltip.border, 1)
+                          radius: Style.space(6)
+                        }
+                        contentItem: Text {
+                          textFormat: Text.PlainText
+                          text: "Send (Enter · Shift+Enter for newline)"
+                          color: Commons.Color.tooltip.text
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.bodySmall
+                          leftPadding: Style.space(8)
+                          rightPadding: Style.space(8)
+                          topPadding: Style.space(4)
+                          bottomPadding: Style.space(4)
+                        }
+                      }
                     }
                   }
                 }

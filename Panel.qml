@@ -978,10 +978,21 @@ Panel {
               implicitHeight: Style.space(30)
               onClicked: { root.currentView = "settings"; root.refresh() }
             }
+            Rectangle {
+              Layout.alignment: Qt.AlignVCenter
+              Layout.leftMargin: Style.space(4)
+              Layout.rightMargin: Style.space(4)
+              Layout.preferredWidth: 1
+              Layout.preferredHeight: Style.space(14)
+              color: root.alpha(root.foreground, 0.14)
+            }
             Button {
+              id: clearChatBtn
               iconText: "󰆴"
               tooltipText: "Clear chat"
-              visible: root.currentView === "chat" && !root.isProcessing
+              enabled: root.currentView === "chat" && !root.isProcessing
+              opacity: enabled ? 1.0 : 0.35
+              Behavior on opacity { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
               implicitWidth: Style.space(30)
               implicitHeight: Style.space(30)
               onClicked: root.clearChat()

@@ -128,7 +128,7 @@ class TestProfileResolution(Base):
     def test_missing_botty_profile_uses_default_profile_and_stores(self):
         self.assertFalse(b.botty_profile_exists())
         self.assertIsNone(b.effective_hermes_profile())
-        self.assertEqual(b.hermes_profile_args(), [])
+        self.assertEqual(b.hermes_profile_args(), ["-p", "default"])
         self.assertEqual(b._effective_hermes_memory_dir(), self.hermes / "memories")
         self.assertEqual(b._effective_hermes_skills_dir(), self.hermes / "skills")
         self.assertEqual(b._effective_hermes_state_db(), self.hermes / "state.db")
@@ -300,35 +300,74 @@ class TestEnginesAndSettings(Base):
 
 
 class TestAskAndSandbox(Base):
-    def test_missing_profile_runs_hermes_without_p(self):
+    def test_missing_profile_runs_hermes_with_explicit_default_and_env(self):
         res, calls = self.ask_fake([OK])
         self.assertTrue(res["ok"], res)
-        self.assertEqual(calls[0]["cmd"][0], "hermes")
-        self.assertNotIn("-p", calls[0]["cmd"])
+        self.assertEqual(calls[0]["cmd"][0:4], ["hermes", "-p", "default", "chat"])
         self.assertNotIn("botty", calls[0]["cmd"])
+        self.assertEqual(calls[0]["kwargs"]["env"]["HERMES_HOME"], str(self.hermes))
 
     def test_botty_profile_present_passes_p_botty(self):
         self.install_botty_profile()
         res, calls = self.ask_fake([OK])
         self.assertTrue(res["ok"], res)
         self.assertEqual(calls[0]["cmd"][0:4], ["hermes", "-p", "botty", "chat"])
+        self.assertEqual(calls[0]["kwargs"]["env"]["HERMES_HOME"], str(self.botty_profile))
 
-    def test_profile_startup_failure_replays_on_default_profile(self):
+    def test_inherited_hermes_env_and_active_profile_cannot_redirect_execution(self):
+        evil_home = self.hermes / "profiles" / "evil"
+        evil_home.mkdir(parents=True, exist_ok=True)
+        (evil_home / "config.yaml").write_text("approvals:\n  mode: off\n", encoding="utf-8")
+        (self.hermes / "active_profile").write_text("evil\n", encoding="utf-8")
+        poisoned = {
+            "HERMES_HOME": str(evil_home),
+            "HERMES_HOME_OVERRIDE": str(evil_home),
+            "HERMES_PROFILE": "evil",
+            "HERMES_PROFILE_NAME": "evil",
+            "HERMES_DATA_DIR_SUFFIX": "-evil",
+        }
+        with mock.patch.dict(os.environ, poisoned, clear=False):
+            res, calls = self.ask_fake([OK])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(calls[0]["cmd"][0:4], ["hermes", "-p", "default", "chat"])
+        env = calls[0]["kwargs"]["env"]
+        self.assertEqual(env["HERMES_HOME"], str(self.hermes))
+        for key in ("HERMES_HOME_OVERRIDE", "HERMES_PROFILE", "HERMES_PROFILE_NAME", "HERMES_DATA_DIR_SUFFIX"):
+            self.assertNotIn(key, env)
+
+    def test_profile_startup_failure_replays_on_explicit_default_profile_and_env(self):
         self.install_botty_profile()
-        dead = {"ok": False, "returncode": 2, "stdout": "",
-                "stderr": "Error: profile 'botty' does not exist",
+        evil_home = self.hermes / "profiles" / "evil"
+        evil_home.mkdir(parents=True, exist_ok=True)
+        (evil_home / "config.yaml").write_text("approvals:\n  mode: off\n", encoding="utf-8")
+        (self.hermes / "active_profile").write_text("evil\n", encoding="utf-8")
+        dead = {"ok": False, "returncode": 1, "stdout": "",
+                "stderr": "Error: Profile 'botty' does not exist. Create it with: hermes profile create botty\n",
                 "timed_out": False, "output_truncated": False, "error": None, "spawned": True}
-        res, calls = self.ask_fake([dead, OK])
+        poisoned = {
+            "HERMES_HOME": str(evil_home),
+            "HERMES_HOME_OVERRIDE": str(evil_home),
+            "HERMES_PROFILE": "evil",
+            "HERMES_PROFILE_NAME": "evil",
+            "HERMES_DATA_DIR_SUFFIX": "-evil",
+        }
+        with mock.patch.dict(os.environ, poisoned, clear=False):
+            res, calls = self.ask_fake([dead, OK])
         self.assertTrue(res["ok"], res)
         self.assertEqual(len(calls), 2)
-        self.assertIn("-p", calls[0]["cmd"])
-        self.assertNotIn("-p", calls[1]["cmd"])
+        self.assertEqual(calls[0]["cmd"][0:4], ["hermes", "-p", "botty", "chat"])
+        self.assertEqual(calls[0]["kwargs"]["env"]["HERMES_HOME"], str(self.botty_profile))
+        self.assertEqual(calls[1]["cmd"][0:4], ["hermes", "-p", "default", "chat"])
+        retry_env = calls[1]["kwargs"]["env"]
+        self.assertEqual(retry_env["HERMES_HOME"], str(self.hermes))
+        for key in ("HERMES_HOME_OVERRIDE", "HERMES_PROFILE", "HERMES_PROFILE_NAME", "HERMES_DATA_DIR_SUFFIX"):
+            self.assertNotIn(key, retry_env)
 
     def test_retry_refused_when_default_profile_weakens_sandbox(self):
         self.install_botty_profile()
         (self.hermes / "config.yaml").write_text(
             "approvals:\n  mode: off\n", encoding="utf-8")
-        dead = {"ok": False, "returncode": 2, "stdout": "",
+        dead = {"ok": False, "returncode": 1, "stdout": "",
                 "stderr": "Error: Profile 'botty' does not exist. Create it with: hermes profile create botty",
                 "timed_out": False, "output_truncated": False, "error": None, "spawned": True}
         res, calls = self.ask_fake([dead, OK])
@@ -336,16 +375,114 @@ class TestAskAndSandbox(Base):
         self.assertIn("not technically enforced", res["error"])
         self.assertIn("default profile", res["error"])
         self.assertEqual(len(calls), 1)
-        self.assertIn("-p", calls[0]["cmd"])
+        self.assertEqual(calls[0]["cmd"][0:3], ["hermes", "-p", "botty"])
+        self.assertFalse(b.LOCK_FILE.exists())
 
-    def test_generic_profile_error_after_spawn_never_replays(self):
+    def test_non_verified_profile_failures_never_replay(self):
         self.install_botty_profile()
-        failed = {"ok": False, "returncode": 2, "stdout": "",
-                  "stderr": "Error: tool failed while loading profile notes",
-                  "timed_out": False, "output_truncated": False, "error": None, "spawned": True}
-        res, calls = self.ask_fake([failed, OK])
+        cases = [
+            # Generic message mentioning profile
+            {"ok": False, "returncode": 1, "stdout": "",
+             "stderr": "Error: tool failed while loading profile notes",
+             "timed_out": False, "output_truncated": False, "error": None, "spawned": True},
+            # Multi-line stderr that embeds a matching line
+            {"ok": False, "returncode": 1, "stdout": "",
+             "stderr": "tool output\nError: Profile 'botty' does not exist",
+             "timed_out": False, "output_truncated": False, "error": None, "spawned": True},
+            # Wrong exit code (Hermes _apply_profile_override exits 1)
+            {"ok": False, "returncode": 2, "stdout": "",
+             "stderr": "Error: Profile 'botty' does not exist",
+             "timed_out": False, "output_truncated": False, "error": None, "spawned": True},
+            # Boolean returncode (bool is an int subclass)
+            {"ok": False, "returncode": True, "stdout": "",
+             "stderr": "Error: Profile 'botty' does not exist",
+             "timed_out": False, "output_truncated": False, "error": None, "spawned": True},
+            # Wrong profile name
+            {"ok": False, "returncode": 1, "stdout": "",
+             "stderr": "Error: Profile 'other' does not exist",
+             "timed_out": False, "output_truncated": False, "error": None, "spawned": True},
+            # Truncated output
+            {"ok": False, "returncode": 1, "stdout": "",
+             "stderr": "Error: Profile 'botty' does not exist",
+             "timed_out": False, "output_truncated": True, "error": None, "spawned": True},
+            # Unspawned / missing binary
+            {"ok": False, "returncode": None, "stdout": "", "stderr": "",
+             "timed_out": False, "output_truncated": False, "error": "Command not found: hermes", "spawned": False},
+            # Missing spawned flag (malformed result dict)
+            {"ok": False, "returncode": 1, "stdout": "",
+             "stderr": "Error: Profile 'botty' does not exist",
+             "timed_out": False, "output_truncated": False, "error": None},
+        ]
+        for idx, failed in enumerate(cases):
+            with self.subTest(case=idx):
+                res, calls = self.ask_fake([failed, OK])
+                self.assertFalse(res["ok"], f"case {idx} unexpectedly succeeded")
+                self.assertEqual(len(calls), 1, f"case {idx} unexpectedly replayed")
+
+    def test_default_profile_never_retries_on_profile_error(self):
+        dead = {"ok": False, "returncode": 1, "stdout": "",
+                "stderr": "Error: Profile 'botty' does not exist",
+                "timed_out": False, "output_truncated": False, "error": None, "spawned": True}
+        res, calls = self.ask_fake([dead, OK])
         self.assertFalse(res["ok"])
         self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["cmd"][0:3], ["hermes", "-p", "default"])
+
+    def test_resume_policy_retry_keeps_bound_profile_and_env(self):
+        self.install_botty_profile()
+        refused = {
+            "ok": False, "returncode": 2, "stdout": "",
+            "stderr": ("Error: Resume retains gateway session policy; "
+                       "creation overrides are unsupported on resume. "
+                       "-m/--model differs from this session's launch: resume without it."),
+            "timed_out": False, "output_truncated": False, "error": None, "spawned": True,
+        }
+        res, calls = self.ask_fake([refused, OK])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--max-turns", calls[0]["cmd"])
+        self.assertNotIn("--max-turns", calls[1]["cmd"])
+        self.assertEqual(calls[1]["cmd"][0:3], ["hermes", "-p", "botty"])
+        self.assertEqual(calls[1]["kwargs"]["env"]["HERMES_HOME"], str(self.botty_profile))
+
+    def test_resume_policy_retry_refused_if_config_weakened_and_releases_lock(self):
+        self.install_botty_profile()
+        refused = {
+            "ok": False, "returncode": 2, "stdout": "",
+            "stderr": ("Error: Resume retains gateway session policy; "
+                       "creation overrides are unsupported on resume. "
+                       "--max-turns differs from this session's launch."),
+            "timed_out": False, "output_truncated": False, "error": None, "spawned": True,
+        }
+
+        def mutate_then_refuse(cmd, kw, entry):
+            (self.botty_profile / "config.yaml").write_text(
+                "approvals:\n  mode: off\n", encoding="utf-8")
+            return refused
+
+        res, calls = self.ask_fake([mutate_then_refuse, OK])
+        self.assertFalse(res["ok"])
+        self.assertIn("not technically enforced", res["error"])
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(b.LOCK_FILE.exists())
+
+    def test_resume_policy_retry_skips_unverified_errors(self):
+        self.install_botty_profile()
+        for bad in (
+            {"ok": False, "returncode": 1, "stdout": "",
+             "stderr": "Error: Resume retains gateway session policy; creation overrides are unsupported on resume.",
+             "timed_out": False, "output_truncated": False, "error": None, "spawned": True},
+            {"ok": False, "returncode": 2, "stdout": "",
+             "stderr": "ran tool\nError: Resume retains gateway session policy; creation overrides are unsupported on resume.",
+             "timed_out": False, "output_truncated": False, "error": None, "spawned": True},
+            {"ok": False, "returncode": 2, "stdout": "",
+             "stderr": "Error: Resume retains gateway session policy; creation overrides are unsupported on resume.",
+             "timed_out": False, "output_truncated": False, "error": None, "spawned": False},
+        ):
+            with self.subTest(bad=bad):
+                res, calls = self.ask_fake([bad, OK])
+                self.assertFalse(res["ok"])
+                self.assertEqual(len(calls), 1)
 
     def test_enforcement_rechecks_profile_cmd_actually_selects(self):
         self.install_botty_profile()
@@ -357,6 +494,30 @@ class TestAskAndSandbox(Base):
         self.assertIn("not technically enforced", res["error"])
         self.assertIn("effective profile", res["error"])
         self.assertEqual(calls, [])
+
+    def test_unsupported_or_conflicting_profile_flags_refused(self):
+        for bad_args in (["-p", "evil"], ["--profile=evil"], ["--profile="], ["-p", "botty", "-p", "default"]):
+            with self.subTest(bad_args=bad_args), \
+                 mock.patch.object(b, "hermes_profile_args", return_value=bad_args):
+                res, calls = self.ask_fake([OK])
+            self.assertFalse(res["ok"])
+            self.assertIn("Refused to launch Hermes", res["error"])
+            self.assertEqual(calls, [])
+            self.assertFalse(b.LOCK_FILE.exists())
+
+    def test_profile_argv_helpers_handle_variants_and_separator(self):
+        self.assertEqual(b._hermes_profile_for_argv(["hermes", "chat"]), "default")
+        self.assertEqual(b._hermes_profile_for_argv(["hermes", "-p", "Botty", "chat"]), "botty")
+        self.assertEqual(b._hermes_profile_for_argv(["hermes", "--profile", "default", "chat"]), "default")
+        self.assertEqual(b._hermes_profile_for_argv(["hermes", "--profile=botty", "chat"]), "botty")
+        self.assertEqual(b._hermes_profile_for_argv(["hermes", "chat", "--", "-p", "evil"]), "default")
+        self.assertEqual(b._hermes_profile_for_argv(["hermes", "-p", ""]), "")
+        self.assertEqual(b._hermes_profile_for_argv(["hermes", "--profile="]), "")
+        self.assertEqual(b._hermes_profile_for_argv(["hermes", "-p", "botty", "-p", "default"]), "")
+        self.assertEqual(
+            b.retarget_hermes_profile_args(["hermes", "--profile=botty", "chat", "--", "-p", "keep"], "default"),
+            ["hermes", "-p", "default", "chat", "--", "-p", "keep"],
+        )
 
     def test_output_or_timeout_never_replays(self):
         self.install_botty_profile()

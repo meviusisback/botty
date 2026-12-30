@@ -1,3 +1,5 @@
+.pragma library
+
 // Model.js - Helper functions and data parsers for Botty Agent QML UI.
 
 /**
@@ -58,13 +60,17 @@ function statusBadgeText(state, headline) {
 function stripReasoning(text) {
   if (!text) return ""
   var t = String(text)
-  t = t.replace(/<[\u200B]?think>[\s\S]*?(?:<[\u200B]?\/think>|$)/gi, "")
-  t = t.replace(/<[\u200B]?scratchpad>[\s\S]*?(?:<[\u200B]?\/scratchpad>|$)/gi, "")
-  t = t.replace(/<thought>[\s\S]*?(?:<\/thought>|$)/gi, "")
-  t = t.replace(/<reasoning>[\s\S]*?(?:<\/reasoning>|$)/gi, "")
-  t = t.replace(/<antThinking>[\s\S]*?(?:<\/antThinking>|$)/gi, "")
-  t = t.replace(/<reflection>[\s\S]*?(?:<\/reflection>|$)/gi, "")
-  t = t.replace(/^(?:Thinking Process|Thought|Reasoning):\s*[\s\S]*?(?=\n\n|\n[A-Z]|$)/gi, "")
+  if (t.indexOf("<") !== -1) {
+    t = t.replace(/<[\u200B]?think>[\s\S]*?(?:<[\u200B]?\/think>|$)/gi, "")
+    t = t.replace(/<[\u200B]?scratchpad>[\s\S]*?(?:<[\u200B]?\/scratchpad>|$)/gi, "")
+    t = t.replace(/<thought>[\s\S]*?(?:<\/thought>|$)/gi, "")
+    t = t.replace(/<reasoning>[\s\S]*?(?:<\/reasoning>|$)/gi, "")
+    t = t.replace(/<antThinking>[\s\S]*?(?:<\/antThinking>|$)/gi, "")
+    t = t.replace(/<reflection>[\s\S]*?(?:<\/reflection>|$)/gi, "")
+  }
+  if (/^(?:Thinking Process|Thought|Reasoning):/i.test(t)) {
+    t = t.replace(/^(?:Thinking Process|Thought|Reasoning):\s*[\s\S]*?(?=\n\n|\n[A-Z]|$)/gi, "")
+  }
   return t.trim()
 }
 

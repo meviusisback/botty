@@ -3,8 +3,9 @@
 const fs = require('fs');
 const vm = require('vm');
 
-let src = fs.readFileSync(__dirname + '/Model.js', 'utf8');
-// Model.js is a plain JS library (no Qt imports); evaluate it and capture functions.
+let src = fs.readFileSync(__dirname + '/Model.js', 'utf8')
+  .replace(/^\s*\.pragma\s+library\s*$/m, '');
+// Model.js is a QML JS library (no Qt imports); evaluate it and capture functions.
 const sandbox = {};
 vm.createContext(sandbox);
 vm.runInContext(src, sandbox);

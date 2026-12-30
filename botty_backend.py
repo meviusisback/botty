@@ -317,25 +317,73 @@ def effective_hermes_profile() -> Optional[str]:
 
 
 def hermes_profile_args() -> List[str]:
-    """`-p botty` when the profile exists, [] (Hermes default) when it does not."""
-    return ["-p", "botty"] if botty_profile_exists() else []
+    """Explicit profile flag: `-p botty` when installed, else `-p default`.
+
+    Never a bare argv: with no -p/--profile, Hermes's pre-parse re-homes to
+    ~/.hermes/active_profile (hermes_cli/main.py::_apply_profile_override), so
+    the enforcement check would read one profile's config while Hermes ran
+    another's — a prompt-injected `hermes profile use` would defeat the sandbox.
+    """
+    return ["-p", "botty"] if botty_profile_exists() else ["-p", "default"]
 
 
 def _effective_hermes_state_db() -> Path:
     return HERMES_STATE_DB if botty_profile_exists() else HERMES_DIR / "state.db"
 
 
+_HERMES_PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
+
+
 def _hermes_config_file_for_profile(profile: Optional[str]) -> Path:
-    """Config file of a Hermes profile: "botty", or None for the default profile."""
-    return HERMES_CONFIG_FILE if profile == "botty" else HERMES_DIR / "config.yaml"
+    """Config file of a Hermes profile: "botty", "default"/None, or another named profile."""
+    name = (profile or "").strip().casefold()
+    if name in ("", "default"):
+        return HERMES_DIR / "config.yaml"
+    if name == "botty":
+        return HERMES_CONFIG_FILE
+    if _HERMES_PROFILE_NAME_RE.match(name):
+        return HERMES_DIR / "profiles" / name / "config.yaml"
+    # Invalid profile id: Hermes rejects it pre-dispatch, so no run can happen.
+    return HERMES_DIR / "config.yaml"
+
+
+def _hermes_active_profile() -> Optional[str]:
+    """Profile named by ~/.hermes/active_profile, as Hermes's pre-parse reads it."""
+    try:
+        name = (HERMES_DIR / "active_profile").read_text(
+            encoding="utf-8-sig").strip().casefold()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return name or None
+
+
+def _hermes_profile_from_argv(argv: List[str]) -> Optional[str]:
+    """Profile Hermes would select for argv: explicit flag, else sticky active_profile.
+
+    Mirrors hermes_cli/main.py::_apply_profile_override (scan_profile_flag, then
+    active_profile when no -p/--profile is given). Botty always pins the profile
+    on its own argv; the sticky fallback keeps the check honest for any argv
+    that omits it.
+    """
+    for i, token in enumerate(argv):
+        if token == "--":
+            break
+        if token in ("-p", "--profile"):
+            if i + 1 < len(argv):
+                name = argv[i + 1].strip().casefold()
+                if name:
+                    return name
+            break
+        if token.startswith("--profile="):
+            name = token.split("=", 1)[1].strip().casefold()
+            if name:
+                return name
+    return _hermes_active_profile()
 
 
 def _hermes_config_file_for_argv(argv: List[str]) -> Path:
     """Config file of the Hermes profile an argv actually selects."""
-    for i, token in enumerate(argv):
-        if token in ("-p", "--profile") and i + 1 < len(argv):
-            return _hermes_config_file_for_profile(argv[i + 1])
-    return _hermes_config_file_for_profile(None)
+    return _hermes_config_file_for_profile(_hermes_profile_from_argv(argv))
 
 
 def _effective_hermes_config_file() -> Path:
@@ -352,19 +400,28 @@ def _effective_hermes_skills_dir() -> Path:
     return (HERMES_BOTTY_DIR / "skills") if botty_profile_exists() else (HERMES_DIR / "skills")
 
 
-def strip_hermes_profile_args(argv: List[str]) -> List[str]:
-    """Drop the `-p botty` pair from a hermes argv list (default-profile retry)."""
+def hermes_default_profile_argv(argv: List[str]) -> List[str]:
+    """Return a hermes argv pinned to the default profile (`-p default`).
+
+    Used for the failed-botty-profile retry. Dropping the flag to a bare argv
+    would let Hermes follow the sticky ~/.hermes/active_profile instead of the
+    default profile whose approval gate the retry check validated.
+    """
     out: List[str] = []
     skip_next = False
     for token in argv:
         if skip_next:
             skip_next = False
             continue
-        if token == "-p":
+        if token in ("-p", "--profile"):
             skip_next = True
             continue
+        if token.startswith("--profile="):
+            continue
         out.append(token)
-    return out
+    if not out:
+        return out
+    return [out[0], "-p", "default", *out[1:]]
 
 
 # The only spawned-process failure that proves Hermes exited during startup
@@ -3875,7 +3932,8 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
 
     # Re-check enforcement for the profile this argv actually selects, not the one
     # detected before prompt assembly: the botty profile can disappear (or its
-    # config change) in between, and Hermes would then run the default profile.
+    # config change) in between. The argv carries an explicit -p botty / -p default
+    # so Hermes cannot follow the sticky active_profile to a third profile.
     if is_sandboxed and engine == "hermes":
         effective_enforcement_state = hermes_approval_enforcement(
             _hermes_config_file_for_argv(cmd)).get("effective", "unknown")
@@ -3940,7 +3998,7 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
         and _hermes_profile_failure(run)
     ):
         append_botty_log("HERMES PROFILE botty unavailable; retrying on default profile")
-        cmd = strip_hermes_profile_args(cmd)
+        cmd = hermes_default_profile_argv(cmd)
         if is_sandboxed:
             retry_enforcement_state = hermes_approval_enforcement(
                 _hermes_config_file_for_argv(cmd)).get("effective", "unknown")
@@ -3948,8 +4006,11 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
                 append_botty_log(
                     "HERMES PROFILE default retry refused: sandbox enforcement is "
                     f"{retry_enforcement_state}")
-                if approval_claimed and not ran_output:
-                    _unclaim_approved_proposal(str(approve_id))
+                _release_ask_lock()
+                try:
+                    query_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
                 return _ask_refused(
                     "Sandboxed mode is not technically enforced: the Hermes approval gate "
                     f"on the default profile is {retry_enforcement_state}. Repair the "

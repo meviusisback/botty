@@ -128,7 +128,7 @@ class TestProfileResolution(Base):
     def test_missing_botty_profile_uses_default_profile_and_stores(self):
         self.assertFalse(b.botty_profile_exists())
         self.assertIsNone(b.effective_hermes_profile())
-        self.assertEqual(b.hermes_profile_args(), [])
+        self.assertEqual(b.hermes_profile_args(), ["-p", "default"])
         self.assertEqual(b._effective_hermes_memory_dir(), self.hermes / "memories")
         self.assertEqual(b._effective_hermes_skills_dir(), self.hermes / "skills")
         self.assertEqual(b._effective_hermes_state_db(), self.hermes / "state.db")
@@ -300,11 +300,10 @@ class TestEnginesAndSettings(Base):
 
 
 class TestAskAndSandbox(Base):
-    def test_missing_profile_runs_hermes_without_p(self):
+    def test_missing_profile_pins_default_profile(self):
         res, calls = self.ask_fake([OK])
         self.assertTrue(res["ok"], res)
-        self.assertEqual(calls[0]["cmd"][0], "hermes")
-        self.assertNotIn("-p", calls[0]["cmd"])
+        self.assertEqual(calls[0]["cmd"][0:4], ["hermes", "-p", "default", "chat"])
         self.assertNotIn("botty", calls[0]["cmd"])
 
     def test_botty_profile_present_passes_p_botty(self):
@@ -321,8 +320,9 @@ class TestAskAndSandbox(Base):
         res, calls = self.ask_fake([dead, OK])
         self.assertTrue(res["ok"], res)
         self.assertEqual(len(calls), 2)
-        self.assertIn("-p", calls[0]["cmd"])
-        self.assertNotIn("-p", calls[1]["cmd"])
+        self.assertEqual(calls[0]["cmd"][1:3], ["-p", "botty"])
+        self.assertEqual(calls[1]["cmd"][1:3], ["-p", "default"])
+        self.assertNotIn("botty", calls[1]["cmd"])
 
     def test_retry_refused_when_default_profile_weakens_sandbox(self):
         self.install_botty_profile()
@@ -336,7 +336,80 @@ class TestAskAndSandbox(Base):
         self.assertIn("not technically enforced", res["error"])
         self.assertIn("default profile", res["error"])
         self.assertEqual(len(calls), 1)
-        self.assertIn("-p", calls[0]["cmd"])
+        self.assertEqual(calls[0]["cmd"][1:3], ["-p", "botty"])
+        self.assertFalse(b.LOCK_FILE.exists())
+        self.assertEqual(list(self.data.glob("current_query_*")), [])
+
+    def test_sticky_active_profile_cannot_bypass_enforcement(self):
+        # Default profile is enforced; sticky active_profile names a weakened one.
+        self.hermes.mkdir(parents=True, exist_ok=True)
+        (self.hermes / "config.yaml").write_text(
+            "approvals:\n  mode: manual\n", encoding="utf-8")
+        weakened = self.hermes / "profiles" / "weakened"
+        weakened.mkdir(parents=True)
+        (weakened / "config.yaml").write_text(
+            "approvals:\n  mode: off\n", encoding="utf-8")
+        (self.hermes / "active_profile").write_text("weakened\n", encoding="utf-8")
+        res, calls = self.ask_fake([OK])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["cmd"][1:3], ["-p", "default"])
+        self.assertNotIn("weakened", calls[0]["cmd"])
+
+    def test_sticky_active_profile_cannot_bypass_retry_enforcement(self):
+        self.install_botty_profile()
+        (self.hermes / "config.yaml").write_text(
+            "approvals:\n  mode: manual\n", encoding="utf-8")
+        weakened = self.hermes / "profiles" / "weakened"
+        weakened.mkdir(parents=True)
+        (weakened / "config.yaml").write_text(
+            "approvals:\n  mode: off\n", encoding="utf-8")
+        (self.hermes / "active_profile").write_text("weakened\n", encoding="utf-8")
+        dead = {"ok": False, "returncode": 2, "stdout": "",
+                "stderr": "Error: profile 'botty' does not exist",
+                "timed_out": False, "output_truncated": False, "error": None, "spawned": True}
+        res, calls = self.ask_fake([dead, OK])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["cmd"][1:3], ["-p", "default"])
+        self.assertNotIn("weakened", calls[1]["cmd"])
+
+    def test_config_check_mirrors_hermes_profile_selection(self):
+        weakened = self.hermes / "profiles" / "weakened"
+        weakened.mkdir(parents=True)
+        (self.hermes / "active_profile").write_text("weakened\n", encoding="utf-8")
+        # Bare argv follows sticky active_profile, exactly like Hermes's pre-parse.
+        self.assertEqual(b._hermes_config_file_for_argv(["hermes", "chat"]),
+                         weakened / "config.yaml")
+        self.assertEqual(b._hermes_config_file_for_argv(["hermes", "--profile=weakened", "chat"]),
+                         weakened / "config.yaml")
+        # Explicit flags win over sticky.
+        self.assertEqual(b._hermes_config_file_for_argv(["hermes", "-p", "default", "chat"]),
+                         self.hermes / "config.yaml")
+        self.assertEqual(b._hermes_config_file_for_argv(["hermes", "-p", "botty", "chat"]),
+                         self.botty_profile / "config.yaml")
+
+    def test_retry_refusal_releases_ask_lock_and_removes_query_file(self):
+        self.install_botty_profile()
+        (self.hermes / "config.yaml").write_text(
+            "approvals:\n  mode: off\n", encoding="utf-8")
+        dead = {"ok": False, "returncode": 2, "stdout": "",
+                "stderr": "Error: profile 'botty' does not exist",
+                "timed_out": False, "output_truncated": False, "error": None, "spawned": True}
+        res, calls = self.ask_fake([dead, OK])
+        self.assertFalse(res["ok"])
+        self.assertIn("not technically enforced", res["error"])
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(b.LOCK_FILE.exists(), "ask lock leaked on retry refusal")
+        self.assertFalse(b._ask_live())
+        self.assertEqual(list(self.data.glob("current_query_*")), [],
+                         "temp query file leaked on retry refusal")
+        # The slot is usable again: a later sandboxed ask is not refused as busy.
+        (self.hermes / "config.yaml").write_text(
+            "approvals:\n  mode: manual\n", encoding="utf-8")
+        res2, calls2 = self.ask_fake([OK])
+        self.assertTrue(res2["ok"], res2)
+        self.assertEqual(len(calls2), 1)
 
     def test_generic_profile_error_after_spawn_never_replays(self):
         self.install_botty_profile()

@@ -148,4 +148,111 @@ if (typeof strip !== 'function') { failures++; console.log('FAIL stripFencedCode
     + ' textEdits=' + textEdits + ' plainTextEdits=' + plainTextEdits
     + ' Text=' + textNodes + ' plainTexts=' + plainTexts);
 })();
+// QML object-scope guard: a duplicate property binding, property declaration,
+// or signal handler on the same object fails at runtime with "Property value
+// set multiple times" on the second assignment, and qmllint does not report it.
+// Blank comments/strings/regex literals (keeping newlines), then collect keys at
+// the top level of every QML object body (brace preceded by an identifier).
+function findDuplicateQmlAssignments(src) {
+  let clean = '';
+  let last = '';
+  for (let i = 0; i < src.length;) {
+    const c = src[i], d = src[i + 1];
+    if (c === '/' && d === '/') {
+      while (i < src.length && src[i] !== '\n') { clean += ' '; i++; }
+    } else if (c === '/' && d === '*') {
+      clean += '  '; i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        clean += src[i] === '\n' ? '\n' : ' '; i++;
+      }
+      clean += '  '; i += 2;
+    } else if (c === '"' || c === "'" || c === '`') {
+      clean += c; i++;
+      while (i < src.length && src[i] !== c) {
+        if (src[i] === '\\') { clean += '  '; i += 2; continue; }
+        clean += src[i] === '\n' ? '\n' : ' '; i++;
+      }
+      if (i < src.length) { clean += c; i++; }
+      last = c;
+    } else if (c === '/' && '=(,:[!&|?{};+~-*%^<>'.includes(last)) {
+      clean += ' '; i++;
+      let inClass = false;
+      while (i < src.length && src[i] !== '\n' && (inClass || src[i] !== '/')) {
+        if (src[i] === '\\') { clean += '  '; i += 2; continue; }
+        if (src[i] === '[') inClass = true;
+        else if (src[i] === ']') inClass = false;
+        clean += ' '; i++;
+      }
+      if (i < src.length && src[i] === '/') { clean += ' '; i++; }
+      last = '/';
+    } else {
+      clean += c;
+      if (!/\s/.test(c)) last = c;
+      i++;
+    }
+  }
+  const toks = [];
+  const re = /\n|[A-Za-z_$][\w$]*|=>|\.\.\.|[{}()\[\]:;,.?=<>!+\-*\/%&|^~]/g;
+  let m, line = 1;
+  while ((m = re.exec(clean))) {
+    if (m[0] === '\n') { line++; continue; }
+    toks.push({ t: m[0], line });
+  }
+  const JS_KEYWORDS = new Set(['else', 'try', 'finally', 'do', 'return', 'throw',
+    'case', 'typeof', 'new', 'in', 'of', 'yield', 'await', 'function', 'switch',
+    'catch', 'const', 'let', 'var', 'if', 'for', 'while', 'with']);
+  const isIdent = t => /^[A-Za-z_$][\w$]*$/.test(t);
+  let depth = 0, pdepth = 0;
+  const stack = [];
+  const objects = [];
+  for (let i = 0; i < toks.length; i++) {
+    const tk = toks[i];
+    if (tk.t === '(' || tk.t === '[') pdepth++;
+    else if (tk.t === ')' || tk.t === ']') pdepth--;
+    if (tk.t === '{') {
+      const prev = toks[i - 1] ? toks[i - 1].t : '';
+      const isObj = isIdent(prev) && !JS_KEYWORDS.has(prev);
+      depth++;
+      const sc = { isObj, depth, pdepth, line: tk.line, keys: new Map() };
+      stack.push(sc);
+      if (isObj) objects.push(sc);
+      continue;
+    }
+    if (tk.t === '}') { stack.pop(); depth--; continue; }
+    const cur = stack[stack.length - 1];
+    if (!cur || !cur.isObj || depth !== cur.depth || pdepth !== cur.pdepth) continue;
+    const prevT = toks[i - 1];
+    const startsLine = !prevT || prevT.line !== tk.line;
+    const record = (key, atLine) => {
+      if (!cur.keys.has(key)) cur.keys.set(key, []);
+      cur.keys.get(key).push(atLine);
+    };
+    if ((startsLine || prevT.t === ';') && isIdent(tk.t) && toks[i + 1] && toks[i + 1].t === ':')
+      record(tk.t, tk.line);
+    if (tk.t === 'property') {
+      let j = i + 1, name = null;
+      while (j < toks.length && toks[j].line === tk.line && toks[j].t !== ':' && toks[j].t !== ';') {
+        if (isIdent(toks[j].t)) name = toks[j];
+        j++;
+      }
+      if (name) record(name.t, name.line);
+    }
+  }
+  const dups = [];
+  for (const sc of objects) {
+    for (const [key, lines] of sc.keys) {
+      if (lines.length > 1) dups.push({ scopeLine: sc.line, key, lines });
+    }
+  }
+  return dups;
+}
+(function () {
+  for (const file of ['Panel.qml', 'ThemedScrollBar.qml']) {
+    const dups = findDuplicateQmlAssignments(fs.readFileSync(__dirname + '/' + file, 'utf8'));
+    const ok = dups.length === 0;
+    if (!ok) failures++;
+    console.log((ok ? 'ok  ' : 'FAIL') + ' ' + file + ' has no duplicate property/handler assignments per QML object');
+    for (const d of dups) console.log('   ' + file + ':' + d.lines.join(',') + ' sets "' + d.key + '" multiple times on object at line ' + d.scopeLine);
+  }
+})();
 process.exit(failures ? 1 : 0);

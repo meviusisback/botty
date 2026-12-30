@@ -102,10 +102,6 @@ Panel {
       || root.attachedFilePath.length > 0
       || root.screenContextEnabled
       || root.situationContextEnabled)
-  onIsProcessingChanged: {
-    if (!root.isProcessing && root.opened && root.currentView === "chat" && promptInput)
-      Qt.callLater(root.focusPrompt)
-  }
 
   readonly property var engineOptions: (function () {
     var out = []
@@ -575,7 +571,10 @@ Panel {
     else root.releasePromptFocus()
   }
   onIsProcessingChanged: {
-    if (!isProcessing && root.opened && root.currentView === "chat") { focusTimer.start(); Qt.callLater(root.focusPrompt) }
+    if (!root.isProcessing && root.opened && root.currentView === "chat") {
+      focusTimer.start()
+      Qt.callLater(root.focusPrompt)
+    }
   }
 
   // ── File watchers (no polling processes) ──────────────────────────────────

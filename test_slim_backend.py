@@ -13,6 +13,7 @@ import shutil
 import stat
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -112,7 +113,6 @@ class Base(unittest.TestCase):
         ]
         if patch:
             ctx.extend(patch)
-        from contextlib import ExitStack
         with ExitStack() as stack:
             for cm in ctx:
                 stack.enter_context(cm)
@@ -557,8 +557,249 @@ class TestAskAndSandbox(Base):
         self.assertTrue(card["sandbox_request"])
         self.assertEqual(card["sandbox_token"], state["token"])
         self.assertTrue(card["sandbox_scope"])
+        self.assertEqual(card["sandbox_profile"], "default")
+        self.assertEqual(card["engine"], "hermes")
         self.assertIsInstance(card["sandbox_minted_at"], int)
         self.assertNotIn("raw_output", card)
+
+    def _approve_card(self, card_id, run_result=OK, patches=None):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append({"cmd": list(cmd), "kwargs": kw})
+            if callable(run_result):
+                return run_result(cmd, kw, calls[-1])
+            return run_result
+
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(b, "run_bounded_process", side_effect=fake_run))
+            stack.enter_context(mock.patch.object(b, "send_system_notification", return_value=None))
+            stack.enter_context(mock.patch.object(b, "hermes_session_exists", return_value=False))
+            for cm in patches or []:
+                stack.enter_context(cm)
+            res = b.ask("I approve this action.", bypass_sandbox=True, approve_id=card_id)
+        return res, calls
+
+    def _mutate_card(self, card_id, mutator):
+        hist = json.loads(b.HISTORY_FILE.read_text(encoding="utf-8"))
+        for m in hist["messages"]:
+            if m.get("id") == card_id:
+                mutator(m)
+        b.HISTORY_FILE.write_text(json.dumps(hist), encoding="utf-8")
+
+    def _mint_reply(self):
+        def respond(cmd, kw, entry):
+            prompt = entry.get("prompt", "")
+            m = re.search(r"SANDBOX PERMISSION REQUIRED \[([0-9a-f]+)\]", prompt)
+            token = m.group(1) if m else ""
+            text = ("🔒 SANDBOX PERMISSION REQUIRED [" + token + "]: create /tmp/x\n\n"
+                    "Proposed Actions:\n"
+                    "- Files to create/modify: /tmp/x\n"
+                    "- Commands to run: touch /tmp/x")
+            return dict(OK, stdout=text)
+        return respond
+
+    DEAD_BOTTY_PROFILE = {
+        "ok": False, "returncode": 1, "stdout": "",
+        "stderr": "Error: Profile 'botty' does not exist. Create it with: hermes profile create botty\n",
+        "timed_out": False, "output_truncated": False, "error": None, "spawned": True,
+    }
+
+    def test_sandboxed_mint_on_botty_persists_botty_profile(self):
+        self.install_botty_profile()
+        card, _ = self._mint_card()
+        self.assertEqual(card["sandbox_profile"], "botty")
+        self.assertEqual(card["engine"], "hermes")
+
+    def test_sandboxed_fallback_mint_persists_default_and_approval_stays_on_default(self):
+        self.install_botty_profile()
+        res, calls = self.ask_fake([self.DEAD_BOTTY_PROFILE, self._mint_reply()])
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["is_permission_required"], res)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["cmd"][0:4], ["hermes", "-p", "botty", "chat"])
+        self.assertEqual(calls[1]["cmd"][0:4], ["hermes", "-p", "default", "chat"])
+        self.assertEqual(calls[1]["kwargs"]["env"]["HERMES_HOME"], str(self.hermes))
+        card = [m for m in b.get_history()["history"]["messages"]
+                if m["role"] == "assistant"][-1]
+        self.assertEqual(card["sandbox_profile"], "default")
+        # The botty profile still exists now, but approval must stay pinned to
+        # the default profile the card was actually minted on.
+        self.assertTrue(b.botty_profile_exists())
+        res2, calls2 = self._approve_card(card["id"])
+        self.assertTrue(res2["ok"], res2)
+        self.assertEqual(len(calls2), 1)
+        self.assertEqual(calls2[0]["cmd"][0:4], ["hermes", "-p", "default", "chat"])
+        self.assertEqual(calls2[0]["kwargs"]["env"]["HERMES_HOME"], str(self.hermes))
+
+    def test_approved_profile_failure_refuses_without_default_fallback(self):
+        self.install_botty_profile()
+        card, _ = self._mint_card()
+        self.assertEqual(card["sandbox_profile"], "botty")
+        res, calls = self._approve_card(card["id"], run_result=self.DEAD_BOTTY_PROFILE)
+        self.assertFalse(res["ok"])
+        err = res["error"].lower()
+        self.assertIn("fresh approval", err)
+        self.assertIn("botty", err)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["cmd"][0:4], ["hermes", "-p", "botty", "chat"])
+        self.assertNotIn("default", calls[0]["cmd"])
+        self.assertFalse(b.LOCK_FILE.exists())
+        self.assertEqual(list(self.data.glob("current_query_*.txt")), [])
+        stored = [m for m in b.get_history()["history"]["messages"]
+                  if m.get("id") == card["id"]][0]
+        self.assertTrue(stored.get("sandbox_approved_at"))
+        # The approval was kept consumed: it cannot be replayed onto default.
+        res2, calls2 = self._approve_card(card["id"])
+        self.assertFalse(res2["ok"])
+        self.assertEqual(calls2, [])
+
+    def test_approve_refused_when_approved_botty_profile_removed_after_mint(self):
+        self.install_botty_profile()
+        card, _ = self._mint_card()
+        self.assertEqual(card["sandbox_profile"], "botty")
+        shutil.rmtree(self.botty_profile)
+        res, calls = self._approve_card(card["id"])
+        self.assertFalse(res["ok"])
+        err = res["error"].lower()
+        self.assertIn("fresh approval", err)
+        self.assertIn("botty", err)
+        self.assertEqual(calls, [])
+        self.assertFalse(b.LOCK_FILE.exists())
+
+    def test_approve_pinned_to_default_when_botty_created_after_mint(self):
+        card, _ = self._mint_card()
+        self.assertEqual(card["sandbox_profile"], "default")
+        self.install_botty_profile()
+        res, calls = self._approve_card(card["id"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["cmd"][0:4], ["hermes", "-p", "default", "chat"])
+        self.assertEqual(calls[0]["kwargs"]["env"]["HERMES_HOME"], str(self.hermes))
+
+    def test_approve_refused_for_legacy_missing_or_invalid_sandbox_profile(self):
+        mutations = [
+            ("missing", lambda m: m.pop("sandbox_profile", None)),
+            ("empty", lambda m: m.__setitem__("sandbox_profile", "")),
+            ("none", lambda m: m.__setitem__("sandbox_profile", None)),
+            ("invalid", lambda m: m.__setitem__("sandbox_profile", "evil")),
+            ("case-variant", lambda m: m.__setitem__("sandbox_profile", "Botty")),
+        ]
+        for label, mutator in mutations:
+            with self.subTest(label=label):
+                b.HISTORY_FILE.unlink(missing_ok=True)
+                card, _ = self._mint_card()
+                self._mutate_card(card["id"], mutator)
+                res, calls = self._approve_card(card["id"])
+                self.assertFalse(res["ok"])
+                self.assertIn("refused", res["error"].lower())
+                self.assertEqual(calls, [])
+                self.assertFalse(b.LOCK_FILE.exists())
+
+    def test_legacy_migration_does_not_fabricate_sandbox_profile(self):
+        card, _ = self._mint_card()
+        hist = json.loads(b.HISTORY_FILE.read_text(encoding="utf-8"))
+        m = [x for x in hist["messages"] if x.get("id") == card["id"]][0]
+        m.pop("sandbox_profile", None)
+        m.pop("sandbox_scope", None)
+        self.assertTrue(b._migrate_legacy_card_scope([m]))
+        self.assertTrue(m.get("sandbox_scope"))
+        self.assertNotIn("sandbox_profile", m)
+
+    def test_approve_refused_when_card_engine_is_not_hermes(self):
+        card, _ = self._mint_card()
+        self._mutate_card(card["id"], lambda m: m.__setitem__("engine", "claude"))
+        res, calls = self._approve_card(card["id"])
+        self.assertFalse(res["ok"])
+        self.assertIn("hermes engine", res["error"].lower())
+        self.assertEqual(calls, [])
+        self.assertFalse(b.LOCK_FILE.exists())
+
+    def test_approve_refused_when_engine_drifted_after_mint(self):
+        card, _ = self._mint_card()
+        self.assertEqual(card["engine"], "hermes")
+        self.set_omarchy_agent("claude")
+        res, calls = self._approve_card(card["id"])
+        self.assertFalse(res["ok"])
+        err = res["error"].lower()
+        self.assertIn("fresh approval", err)
+        self.assertIn("hermes", err)
+        self.assertIn("claude", err)
+        self.assertEqual(calls, [])
+        self.assertFalse(b.LOCK_FILE.exists())
+
+    def test_approved_model_and_provider_come_from_approved_profile_config(self):
+        # Mint on default while the botty profile is absent.
+        card, _ = self._mint_card()
+        self.assertEqual(card["sandbox_profile"], "default")
+        # Now install botty with a different model/provider so a live profile
+        # lookup would pick botty while the approved profile is default.
+        self.install_botty_profile()
+        (self.botty_profile / "config.yaml").write_text(
+            "model:\n  default: botty-model\n  provider: botty-provider\n", encoding="utf-8")
+        (self.hermes / "config.yaml").write_text(
+            "model:\n  default: default-model\n  provider: default-provider\n", encoding="utf-8")
+        res, calls = self._approve_card(card["id"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 1)
+        cmd = calls[0]["cmd"]
+        self.assertEqual(cmd[cmd.index("-m") + 1], "default-model")
+        self.assertEqual(cmd[cmd.index("--provider") + 1], "default-provider")
+        self.assertNotIn("botty-model", cmd)
+        self.assertNotIn("botty-provider", cmd)
+
+    def test_approved_path_binds_engine_once_before_spawn(self):
+        self.set_omarchy_agent("hermes")
+        card, _ = self._mint_card()
+        orig_resolve = b.resolve_engine
+        orig_active = b.get_active_engine
+        resolve_args = []
+        active_calls = []
+
+        def counting_resolve(engine=None):
+            resolve_args.append(engine)
+            result = orig_resolve(engine)
+            if len(resolve_args) == 1:
+                # Flip the default engine immediately after the single bind.
+                self.set_omarchy_agent("claude")
+            return result
+
+        def counting_active(cfg=None):
+            active_calls.append(cfg)
+            return orig_active(cfg)
+
+        res, calls = self._approve_card(card["id"], patches=[
+            mock.patch.object(b, "get_active_engine", side_effect=counting_active),
+            mock.patch.object(b, "resolve_engine", side_effect=counting_resolve),
+        ])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(active_calls), 1)
+        self.assertEqual(len(resolve_args), 1)
+        self.assertEqual(b.get_omarchy_default_agent(), "claude")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["cmd"][0:4], ["hermes", "-p", "default", "chat"])
+        self.assertNotIn("claude", calls[0]["cmd"])
+
+    def test_approved_resume_policy_failure_never_strips_creation_flags(self):
+        self.install_botty_profile()
+        card, _ = self._mint_card()
+        refused = {
+            "ok": False, "returncode": 2, "stdout": "",
+            "stderr": ("Error: Resume retains gateway session policy; "
+                       "creation overrides are unsupported on resume. "
+                       "--max-turns differs from this session's launch: resume without it."),
+            "timed_out": False, "output_truncated": False, "error": None, "spawned": True,
+        }
+        res, calls = self._approve_card(card["id"], run_result=refused)
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(calls), 1)
+        cmd = calls[0]["cmd"]
+        self.assertIn("--yolo", cmd)
+        self.assertIn("--max-turns", cmd)
+        self.assertIn("--run-budget", cmd)
+        self.assertIn("-m", cmd)
+        self.assertIn("--provider", cmd)
+        self.assertFalse(b.LOCK_FILE.exists())
 
     def test_approve_runs_once_with_yolo_and_scope(self):
         card, _ = self._mint_card()

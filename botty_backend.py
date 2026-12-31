@@ -2495,7 +2495,11 @@ def get_active_model_for_engine(engine: Optional[str] = None,
     own default model, so the UI shows no model for them. When ``profile`` is
     given, read that exact profile's config instead of the live active profile.
     """
-    eng = resolve_engine(engine)
+    # Concrete engine ids are already resolved: calling resolve_engine again
+    # would re-read live config/default-agent state that an approved run must
+    # not consult after its single bind.
+    eng = (engine if engine and engine != OMARCHY_DEFAULT_ENGINE_ID
+           else resolve_engine(engine))
     if eng != "hermes":
         return {"model": "", "provider": ""}
     cfg = cfg if cfg is not None else get_config()
@@ -3655,6 +3659,10 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
                 f"session ({reset_err}). Run Clear again or repair the session database, "
                 "then retry. Nothing was sent to the model.")
 
+    # Bind the resolved engine ONCE before the bypass/drift check and reuse it
+    # through model lookup, command construction, and dispatch: a concurrent
+    # external engine switch must not race between refusal and spawn.
+    engine = resolve_engine(get_active_engine())
     approved_scope = ""
     approved_profile = ""
     approval_claimed = False
@@ -3675,15 +3683,14 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
             return _ask_refused(
                 "Sandbox bypass refused: an approved run executes the proposal only. "
                 "Attachments, images and screen context cannot be added to it.")
-        current_engine = resolve_engine(get_active_engine())
-        if current_engine != "hermes":
+        if engine != "hermes":
             _release_ask_lock()
             return _ask_refused(
                 "Sandbox bypass refused: this approval was minted for the Hermes "
-                f"engine, but the active engine is now '{current_engine}'. Fresh "
+                f"engine, but the active engine is now '{engine}'. Fresh "
                 "approval is required. Switch back to Hermes and re-run the task "
                 "sandboxed for a fresh card.",
-                engine=current_engine)
+                engine=engine)
         if approved_profile == "botty" and not botty_profile_exists():
             _release_ask_lock()
             return _ask_refused(
@@ -3861,7 +3868,6 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
         prompt_parts.append(user_query)
     final_prompt = "\n".join(prompt_parts)
 
-    engine = resolve_engine(get_active_engine())
     active_m = get_active_model_for_engine(
         engine, profile=approved_profile if approved_scope else None)
     selected_model = active_m.get("model", "")

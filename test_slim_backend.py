@@ -13,6 +13,7 @@ import shutil
 import stat
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -112,7 +113,6 @@ class Base(unittest.TestCase):
         ]
         if patch:
             ctx.extend(patch)
-        from contextlib import ExitStack
         with ExitStack() as stack:
             for cm in ctx:
                 stack.enter_context(cm)
@@ -562,7 +562,7 @@ class TestAskAndSandbox(Base):
         self.assertIsInstance(card["sandbox_minted_at"], int)
         self.assertNotIn("raw_output", card)
 
-    def _approve_card(self, card_id, run_result=OK):
+    def _approve_card(self, card_id, run_result=OK, patches=None):
         calls = []
 
         def fake_run(cmd, **kw):
@@ -571,9 +571,12 @@ class TestAskAndSandbox(Base):
                 return run_result(cmd, kw, calls[-1])
             return run_result
 
-        with mock.patch.object(b, "run_bounded_process", side_effect=fake_run), \
-             mock.patch.object(b, "send_system_notification", return_value=None), \
-             mock.patch.object(b, "hermes_session_exists", return_value=False):
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(b, "run_bounded_process", side_effect=fake_run))
+            stack.enter_context(mock.patch.object(b, "send_system_notification", return_value=None))
+            stack.enter_context(mock.patch.object(b, "hermes_session_exists", return_value=False))
+            for cm in patches or []:
+                stack.enter_context(cm)
             res = b.ask("I approve this action.", bypass_sandbox=True, approve_id=card_id)
         return res, calls
 
@@ -724,6 +727,58 @@ class TestAskAndSandbox(Base):
         self.assertIn("claude", err)
         self.assertEqual(calls, [])
         self.assertFalse(b.LOCK_FILE.exists())
+
+    def test_approved_model_and_provider_come_from_approved_profile_config(self):
+        # Mint on default while the botty profile is absent.
+        card, _ = self._mint_card()
+        self.assertEqual(card["sandbox_profile"], "default")
+        # Now install botty with a different model/provider so a live profile
+        # lookup would pick botty while the approved profile is default.
+        self.install_botty_profile()
+        (self.botty_profile / "config.yaml").write_text(
+            "model:\n  default: botty-model\n  provider: botty-provider\n", encoding="utf-8")
+        (self.hermes / "config.yaml").write_text(
+            "model:\n  default: default-model\n  provider: default-provider\n", encoding="utf-8")
+        res, calls = self._approve_card(card["id"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 1)
+        cmd = calls[0]["cmd"]
+        self.assertEqual(cmd[cmd.index("-m") + 1], "default-model")
+        self.assertEqual(cmd[cmd.index("--provider") + 1], "default-provider")
+        self.assertNotIn("botty-model", cmd)
+        self.assertNotIn("botty-provider", cmd)
+
+    def test_approved_path_binds_engine_once_before_spawn(self):
+        self.set_omarchy_agent("hermes")
+        card, _ = self._mint_card()
+        orig_resolve = b.resolve_engine
+        orig_active = b.get_active_engine
+        resolve_args = []
+        active_calls = []
+
+        def counting_resolve(engine=None):
+            resolve_args.append(engine)
+            result = orig_resolve(engine)
+            if len(resolve_args) == 1:
+                # Flip the default engine immediately after the single bind.
+                self.set_omarchy_agent("claude")
+            return result
+
+        def counting_active(cfg=None):
+            active_calls.append(cfg)
+            return orig_active(cfg)
+
+        res, calls = self._approve_card(card["id"], patches=[
+            mock.patch.object(b, "get_active_engine", side_effect=counting_active),
+            mock.patch.object(b, "resolve_engine", side_effect=counting_resolve),
+        ])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(active_calls), 1)
+        self.assertEqual(len(resolve_args), 1)
+        self.assertEqual(b.get_omarchy_default_agent(), "claude")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["cmd"][0:4], ["hermes", "-p", "default", "chat"])
+        self.assertNotIn("claude", calls[0]["cmd"])
 
     def test_approved_resume_policy_failure_never_strips_creation_flags(self):
         self.install_botty_profile()

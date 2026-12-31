@@ -262,6 +262,8 @@ Panel {
     if (!m.id) return false
     if (m.sandbox_approved_at || m.sandbox_denied_at || !m.sandbox_token) return false
     if (!m.sandbox_scope) return false
+    if (m.sandbox_profile !== "botty" && m.sandbox_profile !== "default") return false
+    if (m.engine !== "hermes") return false
     if (typeof m.sandbox_minted_at !== "number" || m.sandbox_minted_at <= 0) return false
     if (m.sandbox_minted_at > now + 60) return false
     if (now - m.sandbox_minted_at > 1800) return false
@@ -1299,6 +1301,18 @@ Panel {
                                 font.family: root.fontFamily
                                 font.pixelSize: Style.font.body
                                 font.bold: true
+                                Layout.fillWidth: true
+                              }
+                              Text {
+                                visible: modelData.sandbox_profile === "botty"
+                                  || modelData.sandbox_profile === "default"
+                                textFormat: Text.PlainText
+                                text: "Hermes profile: " + (modelData.sandbox_profile || "")
+                                  + " — approval runs only on this profile."
+                                wrapMode: Text.Wrap
+                                color: root.dim
+                                font.family: root.fontFamily
+                                font.pixelSize: Style.space(10)
                                 Layout.fillWidth: true
                               }
                               Text {

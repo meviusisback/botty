@@ -2487,11 +2487,13 @@ def _update_hermes_config_model(content: str, model_id: str, provider_id: str) -
 
 
 def get_active_model_for_engine(engine: Optional[str] = None,
-                                cfg: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+                                cfg: Optional[Dict[str, Any]] = None,
+                                profile: Optional[str] = None) -> Dict[str, str]:
     """Active model/provider for the concrete engine Botty will run.
 
     Only Hermes has a configurable catalog; other Omarchy agents run with their
-    own default model, so the UI shows no model for them.
+    own default model, so the UI shows no model for them. When ``profile`` is
+    given, read that exact profile's config instead of the live active profile.
     """
     eng = resolve_engine(engine)
     if eng != "hermes":
@@ -2499,7 +2501,8 @@ def get_active_model_for_engine(engine: Optional[str] = None,
     cfg = cfg if cfg is not None else get_config()
     engine_models = cfg.get("engine_models", {})
     fallback = engine_models.get("hermes", {"model": "ox-alpha-free", "provider": "opencode-go"})
-    config_file = _effective_hermes_config_file()
+    config_file = (_hermes_config_file_for_profile(profile)
+                   if profile is not None else _effective_hermes_config_file())
     if config_file.exists():
         try:
             model, provider = _parse_hermes_model_block(config_file.read_text(encoding="utf-8"))
@@ -3332,10 +3335,13 @@ def _migrate_legacy_card_scope(messages) -> bool:
 
 
 def _resolve_approved_proposal(approve_id: str):
-    """Read a sandbox proposal without consuming it. Returns (scope, refusal).
+    """Read a sandbox proposal without consuming it.
 
-    Read-only so the prompt can be assembled from the approved text before
-    anything is written: if assembly fails, the card must still be usable.
+    Returns (scope, sandbox_profile, refusal). Read-only so the prompt can be
+    assembled from the approved text before anything is written: if assembly
+    fails, the card must still be usable. The profile is bound on the card at
+    mint time; missing, legacy or tampered values fail closed rather than
+    deriving a profile from live disk state.
     """
     hist = _load_history_migrated()
     msgs = hist.get("messages", []) if isinstance(hist, dict) else []
@@ -3345,27 +3351,36 @@ def _resolve_approved_proposal(approve_id: str):
         if (m.get("sandbox_request") is not True
                 or m.get("role") != "assistant"
                 or not str(m.get("content", "")).strip()):
-            return "", "that message is not a sandbox permission proposal."
+            return "", "", "that message is not a sandbox permission proposal."
+        profile = m.get("sandbox_profile")
+        if profile not in ("botty", "default"):
+            return "", "", ("that card does not record a valid Hermes profile "
+                            "(botty or default), so it cannot be approved. "
+                            "Re-run the task sandboxed for a fresh card.")
+        if m.get("engine") != "hermes":
+            return "", "", ("that card was not minted for the Hermes engine, so it "
+                            "cannot be approved. Re-run the task sandboxed on Hermes "
+                            "for a fresh card.")
         minted = m.get("sandbox_minted_at")
         if not isinstance(minted, int) or minted <= 0:
             # A card we cannot date cannot be shown fresh: an undated token-bearing
             # card would otherwise stay approvable forever.
-            return "", ("that card does not record when it was made, so it cannot be "
-                        "approved. Re-run the task sandboxed for a fresh card.")
+            return "", "", ("that card does not record when it was made, so it cannot be "
+                            "approved. Re-run the task sandboxed for a fresh card.")
         if minted > time.time() + 60:
             # A stamp ahead of the clock is not a fresh card, it is an unverifiable
             # one: "older than 30 minutes" would never become true for it.
-            return "", ("that card records a time in the future, so it cannot be "
-                        "verified. Re-run the task sandboxed for a fresh card.")
+            return "", "", ("that card records a time in the future, so it cannot be "
+                            "verified. Re-run the task sandboxed for a fresh card.")
         if time.time() - minted > CARD_MAX_AGE_SECONDS:
-            return "", ("that proposal is too old to approve. Re-run the task "
-                        "sandboxed for a fresh card.")
+            return "", "", ("that proposal is too old to approve. Re-run the task "
+                            "sandboxed for a fresh card.")
         if m.get("sandbox_denied_at"):
-            return "", ("that proposal was denied. Re-run the task sandboxed for a "
-                        "fresh card.")
+            return "", "", ("that proposal was denied. Re-run the task sandboxed for a "
+                            "fresh card.")
         if m.get("sandbox_approved_at"):
-            return "", ("that approval was already used. Re-run the task "
-                        "sandboxed for a fresh card.")
+            return "", "", ("that approval was already used. Re-run the task "
+                            "sandboxed for a fresh card.")
         # Only the proposal block is approved, never the rest of the message. The
         # scope is bound to the token that minted the card: a message whose marker
         # came from quoted text has no token and cannot be executed.
@@ -3373,9 +3388,9 @@ def _resolve_approved_proposal(approve_id: str):
         if not scope:
             # Cards minted before the scope was stored cannot be verified: the card
             # would print nothing while the resolver executed re-derived text.
-            return "", ("that card was made by an older Botty and cannot be verified "
-                        "(it does not record the text it would run). Re-run the task "
-                        "sandboxed and approve the fresh card.")
+            return "", "", ("that card was made by an older Botty and cannot be verified "
+                            "(it does not record the text it would run). Re-run the task "
+                            "sandboxed and approve the fresh card.")
         # Re-derive and require an exact match: the string that runs must be the
         # string this code produces from this message NOW. A stored scope left by an
         # older build (no defusing, a different parser) would otherwise be pasted
@@ -3383,19 +3398,19 @@ def _resolve_approved_proposal(approve_id: str):
         fresh = _permission_scope(str(m.get("content", "")),
                                   str(m.get("sandbox_token", "")))
         if not fresh:
-            return "", ("that message does not hold an approvable proposal any more. "
-                        "Re-run the task sandboxed.")
+            return "", "", ("that message does not hold an approvable proposal any more. "
+                            "Re-run the task sandboxed.")
         if fresh != scope and redact_secrets(scope) != fresh:
             # The stored row is redacted (the message keeps secrets out of
             # history.json), so the derived scope is the redacted form of the text
             # the card printed. Anything else is a different proposal: refuse rather
             # than execute text this build did not just derive.
-            return "", ("that card no longer matches the proposal it came from "
-                        "(the message and the stored plan disagree). Re-run the task "
-                        "sandboxed and approve the fresh card.")
-        return scope, ""
-    return "", ("that proposal is no longer in the conversation. Re-run the task "
-                "sandboxed and approve the new card.")
+            return "", "", ("that card no longer matches the proposal it came from "
+                            "(the message and the stored plan disagree). Re-run the task "
+                            "sandboxed and approve the fresh card.")
+        return scope, profile, ""
+    return "", "", ("that proposal is no longer in the conversation. Re-run the task "
+                    "sandboxed and approve the new card.")
 
 
 @_synchronized
@@ -3582,7 +3597,8 @@ def clear_history() -> Dict[str, Any]:
 def add_history_message(role: str, content: str, attachments: Optional[List[Dict[str, Any]]] = None,
                         model: Optional[str] = None, engine: Optional[str] = None,
                         sandbox_request: bool = False, sandbox_token: str = "",
-                        sandbox_mode: Optional[bool] = None, sandbox_scope: str = "") -> None:
+                        sandbox_mode: Optional[bool] = None, sandbox_scope: str = "",
+                        sandbox_profile: str = "") -> None:
     history = load_json_file(HISTORY_FILE, {"session_id": "botty-widget", "messages": []})
     msgs = history.get("messages", [])
     safe_content = redact_secrets((content or "").strip())
@@ -3605,7 +3621,8 @@ def add_history_message(role: str, content: str, attachments: Optional[List[Dict
         "sandbox_token": sandbox_token if sandbox_request else "",
         "sandbox_minted_at": int(time.time()) if sandbox_request else None,
         "sandbox_mode": sandbox_mode if sandbox_request else None,
-        "sandbox_scope": sandbox_scope if sandbox_request else ""
+        "sandbox_scope": sandbox_scope if sandbox_request else "",
+        "sandbox_profile": sandbox_profile if sandbox_request else ""
     }
     msgs.append(msg)
     if len(msgs) > 400:
@@ -3639,13 +3656,14 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
                 "then retry. Nothing was sent to the model.")
 
     approved_scope = ""
+    approved_profile = ""
     approval_claimed = False
     if bypass_sandbox:
         if not approve_id:
             _release_ask_lock()
             return _ask_refused("Sandbox bypass refused: the approved card id is "
                                 "missing, so there is nothing to execute.")
-        approved_scope, refusal = _resolve_approved_proposal(str(approve_id))
+        approved_scope, approved_profile, refusal = _resolve_approved_proposal(str(approve_id))
         if refusal:
             _release_ask_lock()
             return _ask_refused(f"Sandbox bypass refused: {refusal}")
@@ -3657,6 +3675,21 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
             return _ask_refused(
                 "Sandbox bypass refused: an approved run executes the proposal only. "
                 "Attachments, images and screen context cannot be added to it.")
+        current_engine = resolve_engine(get_active_engine())
+        if current_engine != "hermes":
+            _release_ask_lock()
+            return _ask_refused(
+                "Sandbox bypass refused: this approval was minted for the Hermes "
+                f"engine, but the active engine is now '{current_engine}'. Fresh "
+                "approval is required. Switch back to Hermes and re-run the task "
+                "sandboxed for a fresh card.",
+                engine=current_engine)
+        if approved_profile == "botty" and not botty_profile_exists():
+            _release_ask_lock()
+            return _ask_refused(
+                "Sandbox bypass refused: the approved Hermes profile (botty) is no "
+                "longer installed. Fresh approval is required before switching "
+                "profiles. Re-run the task sandboxed for a fresh card.")
 
     set_status("working", headline="Botty is thinking…", last_query=query)
 
@@ -3829,7 +3862,8 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     final_prompt = "\n".join(prompt_parts)
 
     engine = resolve_engine(get_active_engine())
-    active_m = get_active_model_for_engine(engine)
+    active_m = get_active_model_for_engine(
+        engine, profile=approved_profile if approved_scope else None)
     selected_model = active_m.get("model", "")
     if selected_model and not _valid_engine_id(selected_model):
         selected_model = ""
@@ -3840,10 +3874,10 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     # The directive is a SESSION preamble: `--continue` keeps it in the session,
     # so it is sent only to a fresh session. The approved run gets no preamble.
     include_directive = True
-    if engine == "hermes":
-        include_directive = not hermes_session_has_preamble(HERMES_SESSION_NAME)
     if approved_scope:
         include_directive = False
+    elif engine == "hermes":
+        include_directive = not hermes_session_has_preamble(HERMES_SESSION_NAME)
 
     # An approved bypass carries no user text; an empty row in the chat says nothing.
     if user_query.strip() or not approved_scope:
@@ -3944,7 +3978,7 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
             approved_session = f"botty-approved-{int(time.time())}-{os.urandom(3).hex()}"
             cmd = [
                 "hermes",
-                *hermes_profile_args(),
+                "-p", approved_profile,
                 "chat",
                 "-Q",
                 "--query-file", str(query_tmp),
@@ -3989,7 +4023,7 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     hermes_config_file: Optional[Path] = None
     hermes_env: Optional[Dict[str, str]] = None
     if engine == "hermes":
-        hermes_profile = _hermes_profile_for_argv(cmd)
+        hermes_profile = approved_profile if approved_scope else _hermes_profile_for_argv(cmd)
         try:
             hermes_config_file = _hermes_config_file_for_profile(hermes_profile)
             hermes_env = _bind_hermes_profile_env(hermes_profile)
@@ -4058,19 +4092,20 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
     # Did any attempt actually produce output? That, not the shape of the last
     # dict, is what decides whether the card may be handed back.
     ran_output = bool(run.get("stdout"))
-    # Profile fallback: the botty profile existed at lookup time but Hermes
-    # exited during startup profile resolution (profile removed/not found).
-    # Nothing could have executed, so replay the same prompt explicitly bound
-    # to the default profile and its HERMES_HOME — but only after confirming
-    # that profile's approval gate is enforced too: replaying a sandboxed
-    # request onto a weakened default profile would silently weaken the
-    # user-facing sandbox guarantee.
-    if (
+    profile_failure = (
         engine == "hermes"
         and not ran_output
         and hermes_profile == "botty"
         and _hermes_profile_failure(run)
-    ):
+    )
+    if profile_failure and not approved_scope and not bypass_sandbox:
+        # Profile fallback: the botty profile existed at lookup time but Hermes
+        # exited during startup profile resolution (profile removed/not found).
+        # Nothing could have executed, so replay the same prompt explicitly bound
+        # to the default profile and its HERMES_HOME — but only after confirming
+        # that profile's approval gate is enforced too: replaying a sandboxed
+        # request onto a weakened default profile would silently weaken the
+        # user-facing sandbox guarantee.
         append_botty_log("HERMES PROFILE botty unavailable; retrying on default profile")
         hermes_profile = "default"
         cmd = retarget_hermes_profile_args(cmd, hermes_profile)
@@ -4083,8 +4118,6 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
                 append_botty_log(
                     "HERMES PROFILE default retry refused: sandbox enforcement is "
                     f"{retry_enforcement_state}")
-                if approval_claimed and not ran_output:
-                    _unclaim_approved_proposal(str(approve_id))
                 _release_ask_lock()
                 try:
                     query_tmp.unlink(missing_ok=True)
@@ -4109,6 +4142,22 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
                 _unclaim_approved_proposal(str(approve_id))
             raise
         ran_output = bool(run.get("stdout"))
+    elif profile_failure:
+        # Approved runs never switch profiles: the user approved this proposal on
+        # the botty profile, so a fresh approval is required before running it on
+        # any other profile. Keep the approval consumed (no unclaim/retry).
+        append_botty_log(
+            "HERMES PROFILE botty unavailable on approved run; refusing profile switch")
+        _release_ask_lock()
+        try:
+            query_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return _ask_refused(
+            "Sandbox bypass refused: the approved Hermes profile (botty) failed to "
+            "start. Fresh approval is required before switching profiles. "
+            "Re-run the task sandboxed for a fresh card.",
+            engine=engine, model=selected_model)
     # Safety net (race-free): if the session was created between our ledger
     # check and the spawn, the resume above fails validation before any LLM
     # call. Strip the creation flags and run once more with the same bound
@@ -4118,6 +4167,8 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
         engine == "hermes"
         and not ran_output
         and _hermes_resume_policy_failure(run)
+        and not approved_scope
+        and not bypass_sandbox
     ):
         append_botty_log("HERMES RESUME rejected creation flags; retrying without them")
         cmd = strip_hermes_creation_flags(cmd)
@@ -4128,8 +4179,6 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
                 append_botty_log(
                     "HERMES RESUME retry refused: sandbox enforcement is "
                     f"{resume_enforcement_state}")
-                if approval_claimed and not ran_output:
-                    _unclaim_approved_proposal(str(approve_id))
                 _release_ask_lock()
                 try:
                     query_tmp.unlink(missing_ok=True)
@@ -4224,7 +4273,8 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
                             sandbox_request=is_permission_required,
                             sandbox_token=approval_token,
                             sandbox_mode=bool(get_sandbox_mode()),
-                            sandbox_scope=_minted_scope)
+                            sandbox_scope=_minted_scope,
+                            sandbox_profile=(hermes_profile or "") if engine == "hermes" else "")
 
         if is_permission_required:
             set_status("idle", headline="Permission Required", last_query=query)

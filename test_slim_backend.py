@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import tempfile
 import unittest
@@ -141,6 +142,12 @@ class TestProfileResolution(Base):
         self.assertEqual(b._effective_hermes_memory_dir(), self.botty_profile / "memories")
         self.assertEqual(b._effective_hermes_state_db(), self.botty_profile / "state.db")
         self.assertEqual(b._effective_hermes_config_file(), self.botty_profile / "config.yaml")
+
+    def test_hermes_state_db_helper_selects_per_profile_db(self):
+        self.assertEqual(b._hermes_state_db_for_profile("botty"), self.botty_profile / "state.db")
+        self.assertEqual(b._hermes_state_db_for_profile("default"), self.hermes / "state.db")
+        self.assertEqual(b._hermes_state_db_for_profile(None), self.hermes / "state.db")
+        self.assertEqual(b._hermes_state_db_for_profile("Botty"), self.botty_profile / "state.db")
 
 
 class TestSnapshotAndHistory(Base):
@@ -892,6 +899,240 @@ class TestAskAndSandbox(Base):
         self.assertFalse(res["ok"])
         self.assertIn("proposal only", res["error"].lower())
         fake.assert_not_called()
+
+
+class TestClearChatProfiles(Base):
+    DEAD_BOTTY_PROFILE = TestAskAndSandbox.DEAD_BOTTY_PROFILE
+
+    def setUp(self):
+        super().setUp()
+        self.default_db = self.hermes / "state.db"
+        self.botty_db = self.botty_profile / "state.db"
+
+    def seed_db(self, path, rows):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(path))
+        try:
+            con.execute("CREATE TABLE IF NOT EXISTS sessions "
+                        "(id TEXT PRIMARY KEY, title TEXT, started_at REAL DEFAULT 0)")
+            con.execute("CREATE TABLE IF NOT EXISTS messages "
+                        "(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT)")
+            for sid, title in rows:
+                con.execute("INSERT OR REPLACE INTO sessions (id, title) VALUES (?, ?)",
+                            (sid, title))
+            con.commit()
+        finally:
+            con.close()
+
+    def titles(self, path):
+        con = sqlite3.connect(str(path))
+        try:
+            return [r[0] for r in con.execute(
+                "SELECT title FROM sessions ORDER BY id").fetchall()]
+        finally:
+            con.close()
+
+    def assert_no_active_widget(self, path):
+        titles = self.titles(path)
+        self.assertNotIn("botty-widget", titles)
+        return titles
+
+    def test_session_exists_distinguishes_omitted_profile_from_default(self):
+        self.install_botty_profile()
+        self.seed_db(self.botty_db, [("b-sess", "only-in-botty")])
+        self.seed_db(self.default_db, [("d-sess", "only-in-default")])
+        self.assertTrue(b.hermes_session_exists("only-in-botty"))
+        self.assertFalse(b.hermes_session_exists("only-in-default"))
+        self.assertTrue(b.hermes_session_exists("only-in-default", profile="default"))
+        self.assertFalse(b.hermes_session_exists("only-in-botty", profile="default"))
+        self.assertTrue(b.hermes_session_exists("only-in-botty", profile="botty"))
+        self.assertTrue(b.hermes_session_exists("only-in-default", profile=None))
+        self.assertFalse(b.hermes_session_exists("only-in-botty", profile=None))
+
+    def test_reset_archives_both_profiles_with_real_sqlite(self):
+        self.install_botty_profile()
+        self.seed_db(self.botty_db, [("b-widget", "botty-widget"), ("b-keep", "unrelated-botty")])
+        self.seed_db(self.default_db, [("d-widget", "botty-widget"), ("d-keep", "unrelated-default")])
+        res = b.reset_hermes_session()
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["reset"], res)
+        self.assertEqual(sorted(res["archived_sessions"]), ["b-widget", "d-widget"])
+        self.assertEqual(sorted(res["profiles"].keys()), ["botty", "default"])
+        self.assertTrue(res["profiles"]["botty"]["reset"])
+        self.assertTrue(res["profiles"]["default"]["reset"])
+        for db, keep in ((self.botty_db, "unrelated-botty"),
+                         (self.default_db, "unrelated-default")):
+            titles = self.assert_no_active_widget(db)
+            self.assertTrue(any(t.startswith("archived-botty-widget-") for t in titles), titles)
+            self.assertIn(keep, titles)
+        # clear_history() also resets both profiles on a real database.
+        self.seed_db(self.botty_db, [("b-widget-2", "botty-widget")])
+        self.seed_db(self.default_db, [("d-widget-2", "botty-widget")])
+        cleared = b.clear_history()
+        self.assertTrue(cleared["ok"], cleared)
+        self.assert_no_active_widget(self.botty_db)
+        self.assert_no_active_widget(self.default_db)
+        self.assertFalse(b.RESET_STATE_FILE.exists())
+
+    def test_clear_history_archives_default_when_botty_dir_absent(self):
+        self.assertFalse(self.botty_profile.exists())
+        self.seed_db(self.default_db, [("d-widget", "botty-widget"), ("d-keep", "other")])
+        cleared = b.clear_history()
+        self.assertTrue(cleared["ok"], cleared)
+        titles = self.assert_no_active_widget(self.default_db)
+        self.assertTrue(any(t.startswith("archived-botty-widget-") for t in titles), titles)
+        self.assertIn("other", titles)
+        self.assertFalse(self.botty_profile.exists())
+        self.assertFalse(b.RESET_STATE_FILE.exists())
+
+    def test_missing_state_dbs_are_ok_and_never_created(self):
+        res = b.reset_hermes_session()
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["reset"], res)
+        self.assertEqual(res["profiles"]["botty"]["reason"], "No state.db")
+        self.assertEqual(res["profiles"]["default"]["reason"], "No state.db")
+        self.assertFalse(self.hermes.exists())
+        self.assertFalse(self.botty_profile.exists())
+        # One missing DB: the existing one is archived, the missing one stays absent.
+        self.install_botty_profile()
+        self.seed_db(self.botty_db, [("b-widget", "botty-widget")])
+        res = b.reset_hermes_session()
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["reset"], res)
+        self.assertEqual(res["profiles"]["default"]["reason"], "No state.db")
+        self.assertFalse(self.default_db.exists())
+        self.assert_no_active_widget(self.botty_db)
+
+    def test_reset_fails_closed_when_non_effective_profile_errors(self):
+        self.install_botty_profile()
+        self.seed_db(self.botty_db, [("b-widget", "botty-widget")])
+        self.default_db.write_bytes(b"not a sqlite database")
+        res = b.reset_hermes_session()
+        self.assertFalse(res["ok"], res)
+        self.assertIn("default", res["errors"])
+        self.assertFalse(res["profiles"]["default"]["ok"])
+        self.assertTrue(res["profiles"]["botty"]["reset"])
+        self.assertTrue(res["reset"], res)
+        self.assert_no_active_widget(self.botty_db)
+
+    def test_partial_failure_clear_stays_armed_and_retries_after_repair(self):
+        self.install_botty_profile()
+        self.seed_db(self.botty_db, [("b-widget", "botty-widget")])
+        self.default_db.write_bytes(b"not a sqlite database")
+        res = b.clear_history()
+        self.assertFalse(res["ok"], res)
+        self.assertTrue(res["history_cleared"])
+        self.assertFalse(res["session_reset"])
+        self.assertTrue(b.RESET_STATE_FILE.exists())
+        self.assertTrue(b._reset_pending())
+        self.assert_no_active_widget(self.botty_db)
+        with mock.patch.object(b, "run_bounded_process") as run, \
+             mock.patch.object(b, "send_system_notification", return_value=None), \
+             mock.patch.object(b, "hermes_session_exists", return_value=False):
+            refused = b.ask("next message")
+        self.assertFalse(refused["ok"])
+        self.assertIn("paused", refused["error"].lower())
+        self.assertIn("Nothing was sent", refused["error"])
+        run.assert_not_called()
+        self.assertTrue(b.RESET_STATE_FILE.exists())
+        # Repair the corrupt DB; retry archives it and dispatches.
+        self.default_db.unlink()
+        self.seed_db(self.default_db, [("d-widget", "botty-widget"), ("d-keep", "other")])
+        res, calls = self.ask_fake([OK])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(b.RESET_STATE_FILE.exists())
+        self.assertFalse(b._reset_pending())
+        titles = self.assert_no_active_widget(self.default_db)
+        self.assertTrue(any(t.startswith("archived-botty-widget-") for t in titles), titles)
+        self.assertIn("other", titles)
+        self.assert_no_active_widget(self.botty_db)
+
+    def test_clear_then_fallback_has_no_active_default_session_before_dispatch(self):
+        self.install_botty_profile()
+        self.seed_db(self.botty_db, [("b-widget", "botty-widget")])
+        self.seed_db(self.default_db, [("d-widget", "botty-widget")])
+        cleared = b.clear_history()
+        self.assertTrue(cleared["ok"], cleared)
+        observed = []
+
+        def respond(cmd, kw, entry):
+            observed.append(self.titles(self.default_db))
+            return OK
+
+        res, calls = self.ask_fake([self.DEAD_BOTTY_PROFILE, respond])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["cmd"][0:4], ["hermes", "-p", "default", "chat"])
+        self.assertTrue(observed)
+        self.assertNotIn("botty-widget", observed[0])
+        self.assert_no_active_widget(self.default_db)
+
+    def test_fallback_archives_pre_existing_default_session_before_dispatch(self):
+        self.install_botty_profile()
+        self.seed_db(self.default_db, [("d-widget", "botty-widget"), ("d-keep", "other")])
+        observed = []
+
+        def respond(cmd, kw, entry):
+            observed.append(self.titles(self.default_db))
+            return OK
+
+        res, calls = self.ask_fake([self.DEAD_BOTTY_PROFILE, respond])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(observed)
+        self.assertNotIn("botty-widget", observed[0])
+        self.assertTrue(any(t.startswith("archived-botty-widget-") for t in observed[0]),
+                        observed[0])
+        titles = self.assert_no_active_widget(self.default_db)
+        self.assertIn("other", titles)
+
+    def test_fallback_refuses_when_default_reset_fails_and_releases_lock(self):
+        self.install_botty_profile()
+        self.default_db.write_bytes(b"not a sqlite database")
+        res, calls = self.ask_fake([self.DEAD_BOTTY_PROFILE])
+        self.assertFalse(res["ok"], res)
+        self.assertIn("could not be reset", res["error"])
+        self.assertIn("not a database", res["error"].lower())
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(b.LOCK_FILE.exists())
+        self.assertEqual(list(self.data.glob("current_query_*.txt")), [])
+        hist = b.get_history()["history"]["messages"]
+        self.assertTrue(any("⚠️" in m.get("content", "") and "could not be reset" in m.get("content", "")
+                            for m in hist))
+
+    def test_fallback_strips_creation_flags_when_default_session_exists(self):
+        self.install_botty_profile()
+
+        def exists(name, *args, **kwargs):
+            return kwargs.get("profile") == "default"
+
+        res, calls = self.ask_fake(
+            [self.DEAD_BOTTY_PROFILE, OK],
+            patch=[mock.patch.object(b, "hermes_session_exists", side_effect=exists)])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--max-turns", calls[0]["cmd"])
+        self.assertIn("--run-budget", calls[0]["cmd"])
+        self.assertNotIn("--max-turns", calls[1]["cmd"])
+        self.assertNotIn("--run-budget", calls[1]["cmd"])
+
+    def test_fallback_reincludes_directive_in_fresh_default_session(self):
+        self.install_botty_profile()
+        self.seed_db(self.botty_db, [("s-botty", "botty-widget")])
+        con = sqlite3.connect(str(self.botty_db))
+        try:
+            con.execute("INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)",
+                        ("s-botty", "user", b.SESSION_PREAMBLE_MARKER + "\nold prompt"))
+            con.commit()
+        finally:
+            con.close()
+        res, calls = self.ask_fake([self.DEAD_BOTTY_PROFILE, OK])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn(b.SESSION_PREAMBLE_MARKER, calls[0]["prompt"])
+        self.assertIn(b.SESSION_PREAMBLE_MARKER, calls[1]["prompt"])
+        self.assertIn("[END SYSTEM DIRECTIVE]", calls[1]["prompt"])
 
 
 class TestSituationAndMemories(Base):

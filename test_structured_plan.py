@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 import time
@@ -88,11 +89,11 @@ class TestPlanSchema(PlanBase):
              "expected_sha256": hexsha}]}
         scope2 = b.render_approved_plan_scope(b._validate_approved_plan(plan2))
         self.assertIn("sha256=aaaaaaaaaaaa...", scope2)
-        # Format controls in argv are allowed by the schema but stripped from display.
+        # Format controls in argv are rejected at validation, not silently stripped.
         bidi_plan = {"version": 1, "steps": [{"type": "exec",
                                               "argv": ["/bin/echo", "a\u202eb"]}]}
-        scope3 = b.render_approved_plan_scope(b._validate_approved_plan(bidi_plan))
-        self.assertNotIn("\u202e", scope3)
+        with self.assertRaises(ValueError):
+            b._validate_approved_plan(bidi_plan)
 
     def test_rejects_bad_plans(self):
         base_exec = {"type": "exec", "argv": ["/bin/true"]}
@@ -198,6 +199,136 @@ class TestPlanSchema(PlanBase):
         self.assertIn("```botty-plan", envelope)
         self.assertIn("expected_sha256", envelope)
         self.assertNotIn("Proposed Actions", envelope)
+
+
+class TestApprovalArgParity(PlanBase):
+    def test_exhaustive_format_controls_are_rejected(self):
+        controls = b._format_controls()
+        for cp in range(0x110000):
+            ch = chr(cp)
+            if ch.translate(controls) != ch:
+                with self.subTest(cp=cp):
+                    self.assertTrue(
+                        b._approved_has_disallowed_chars(ch, allow_lf_tab=False))
+                    self.assertTrue(
+                        b._approved_has_disallowed_chars(ch, allow_lf_tab=True))
+
+    def test_exec_argv_rejects_disallowed_chars(self):
+        bad_chars = ["\u202e", "\u200b", "\u034f", "\u00a0", "\u3000", "\n",
+                     "\r", "\t", "\x1b", "\u2028", "\u2029", "\x00", "\ud800"]
+        for ch in bad_chars:
+            for position, argv in (("argv0", ["/bin/tr" + ch + "ue"]),
+                                   ("argv1", ["/bin/echo", "a" + ch + "b"])):
+                with self.subTest(ch=repr(ch), position=position):
+                    plan = {"version": 1, "steps": [{"type": "exec", "argv": argv}]}
+                    with self.assertRaises(ValueError):
+                        b._validate_approved_plan(plan)
+
+    def test_exec_argv_renders_losslessly(self):
+        args = ["/bin/echo", "two words", "café", "日本語", "a'b", 'a"b', "a\\b"]
+        plan = {"version": 1, "steps": [{"type": "exec", "argv": args}]}
+        validated = b._validate_approved_plan(plan)
+        rendered = b.render_approved_plan_scope(validated)
+        prefix = "1. EXEC (cwd=" + shlex.quote(b._default_approved_cwd()) + "): "
+        self.assertTrue(rendered.startswith(prefix), rendered)
+        self.assertEqual(shlex.split(rendered[len(prefix):]), args)
+
+    def test_cwd_and_path_reject_hidden_and_non_ascii_space_chars(self):
+        plans = {
+            "cgj-path": {"version": 1, "steps": [
+                {"type": "write_file", "path": "/tmp/a\u034fb", "content": "x",
+                 "expected_sha256": None}]},
+            "nbsp-path": {"version": 1, "steps": [
+                {"type": "write_file", "path": "/tmp/a\u00a0b", "content": "x",
+                 "expected_sha256": None}]},
+            "ideographic-space-path": {"version": 1, "steps": [
+                {"type": "write_file", "path": "/tmp/a\u3000b", "content": "x",
+                 "expected_sha256": None}]},
+            "cgj-cwd": {"version": 1, "steps": [
+                {"type": "exec", "argv": ["/bin/true"], "cwd": "/tmp/a\u034fb"}]},
+            "nbsp-cwd": {"version": 1, "steps": [
+                {"type": "exec", "argv": ["/bin/true"], "cwd": "/tmp/a\u00a0b"}]},
+            "ideographic-space-cwd": {"version": 1, "steps": [
+                {"type": "exec", "argv": ["/bin/true"], "cwd": "/tmp/a\u3000b"}]},
+        }
+        for label, plan in plans.items():
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    b._validate_approved_plan(plan)
+
+    def test_normalize_rejects_symlink_cwd_resolving_to_disallowed_name(self):
+        root = Path(os.path.realpath(self.td.name))
+        for label, ch in (("nbsp", "\u00a0"), ("cgj", "\u034f")):
+            with self.subTest(label=label):
+                real = root / ("hidden" + ch + "dir")
+                real.mkdir()
+                link = root / ("clean-" + label)
+                os.symlink(str(real), str(link))
+                plan = {"version": 1, "steps": [
+                    {"type": "exec", "argv": ["/bin/true"], "cwd": str(link)}]}
+                with self.assertRaises(ValueError):
+                    b._normalize_approved_plan(plan)
+
+    def test_cwd_with_metacharacters_is_quoted_in_scope(self):
+        plan = {"version": 1, "steps": [
+            {"type": "exec", "argv": ["/bin/rm", "-rf", "/tmp/x"],
+             "cwd": "/tmp/foo): /bin/rm"}]}
+        scope = b.render_approved_plan_scope(plan)
+        self.assertIn(
+            "1. EXEC (cwd='/tmp/foo): /bin/rm'): /bin/rm -rf /tmp/x", scope)
+
+    def test_write_file_content_rejection_and_acceptance(self):
+        bad_chars = ["\x00", "\u202e", "\u200b", "\u034f", "\u00a0", "\u3000",
+                     "\r", "\x1b", "\x08", "\u2028", "\u2029", "\ud800"]
+        for ch in bad_chars:
+            with self.subTest(ch=repr(ch)):
+                plan = {"version": 1, "steps": [
+                    {"type": "write_file", "path": "/tmp/x",
+                     "content": "a" + ch + "b", "expected_sha256": None}]}
+                with self.assertRaises(ValueError):
+                    b._validate_approved_plan(plan)
+        ok = {"version": 1, "steps": [
+            {"type": "write_file", "path": "/tmp/x",
+             "content": "café\n\tline2\n", "expected_sha256": None}]}
+        validated = b._validate_approved_plan(ok)
+        self.assertEqual(validated, ok)
+        scope = b.render_approved_plan_scope(validated)
+        self.assertIn("café\n\tline2\n", scope)
+
+    def test_expected_sha256_rejects_trailing_newline(self):
+        plan = {"version": 1, "steps": [
+            {"type": "write_file", "path": "/tmp/x", "content": "x",
+             "expected_sha256": "a" * 64 + "\n"}]}
+        with self.assertRaises(ValueError):
+            b._validate_approved_plan(plan)
+
+    def test_render_boundary_rejects_unvalidated_hidden_characters(self):
+        cases = {
+            "argv-bidi": {"version": 1, "steps": [
+                {"type": "exec", "argv": ["/bin/echo", "a\u202eb"]}]},
+            "argv-nbsp": {"version": 1, "steps": [
+                {"type": "exec", "argv": ["/bin/echo", "a\u00a0b"]}]},
+            "cwd-bidi": {"version": 1, "steps": [
+                {"type": "exec", "argv": ["/bin/true"], "cwd": "/tmp/a\u202eb"}]},
+            "cwd-nbsp": {"version": 1, "steps": [
+                {"type": "exec", "argv": ["/bin/true"], "cwd": "/tmp/a\u00a0b"}]},
+            "path-bidi": {"version": 1, "steps": [
+                {"type": "write_file", "path": "/tmp/a\u202eb", "content": "x",
+                 "expected_sha256": None}]},
+            "path-nbsp": {"version": 1, "steps": [
+                {"type": "write_file", "path": "/tmp/a\u00a0b", "content": "x",
+                 "expected_sha256": None}]},
+            "content-bidi": {"version": 1, "steps": [
+                {"type": "write_file", "path": "/tmp/x", "content": "a\u202eb",
+                 "expected_sha256": None}]},
+            "content-nbsp": {"version": 1, "steps": [
+                {"type": "write_file", "path": "/tmp/x", "content": "a\u00a0b",
+                 "expected_sha256": None}]},
+        }
+        for label, plan in cases.items():
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    b.render_approved_plan_scope(plan)
 
 
 class TestPlanBinding(PlanBase):
@@ -316,10 +447,10 @@ class TestApprovedExec(PlanBase):
         root = Path(os.path.realpath(self.td.name))
         pidfile = root / "child.pid"
         code = (
-            "import subprocess, sys, time\n"
-            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
-            f"open({json.dumps(str(pidfile))}, 'w').write(str(p.pid))\n"
-            "time.sleep(30)\n"
+            "import subprocess, sys, time; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"open({json.dumps(str(pidfile))}, 'w').write(str(p.pid)); "
+            "time.sleep(30)"
         )
         plan = {"version": 1, "steps": [
             {"type": "exec", "cwd": str(root), "argv": [sys.executable, "-c", code]}]}
@@ -349,10 +480,10 @@ class TestApprovedExec(PlanBase):
     def test_exec_truncates_and_redacts_output(self):
         root = os.path.realpath(self.td.name)
         code = (
-            "import sys\n"
-            "print('sk-abcdefghijklmnopqrstuvwx')\n"
-            "print('A' * 40000)\n"
-            "sys.stderr.write('E' * 40000)\n"
+            "import sys; "
+            "print('sk-abcdefghijklmnopqrstuvwx'); "
+            "print('A' * 40000); "
+            "sys.stderr.write('E' * 40000)"
         )
         plan = {"version": 1, "steps": [
             {"type": "exec", "cwd": root, "argv": [sys.executable, "-c", code]}]}

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "meviusisback.botty",
   "name": "Botty",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "author": "meviusisback",
   "license": "MIT",
   "description": "Lean desktop AI agent widget that follows the Omarchy default agent (or Hermes directly) with screen awareness, file context, persistent memory, sandbox approvals, and native Omarchy desktop actions. Requires Omarchy 4.6.0 or newer.",

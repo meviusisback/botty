@@ -931,8 +931,8 @@ def _marker_line_carries_token(line: str, token: str) -> bool:
 
 # Bidi and other format controls: Qt applies the Unicode bidi algorithm to
 # Text.PlainText, so one of these makes the card READ in a different order than
-# the bytes it describes. Validation rejects them in metadata; rendering also
-# strips them as defence in depth.
+# the bytes it describes. Validation and the render boundary both reject them;
+# this table is the single source of truth for the drift-invariant test.
 _FORMAT_CONTROLS_CACHE = None
 
 # Precomputed Unicode Cf (plus 00AD/FEFF/180E/034F) and Zs code-point ranges.
@@ -989,7 +989,7 @@ _APPROVED_EXISTING_FILE_MAX_BYTES = 1024 * 1024
 _APPROVED_PLAN_FENCE = "botty-plan"
 _APPROVED_WRITE_CONTENT_BEGIN = "----- BEGIN EXACT CONTENT -----"
 _APPROVED_WRITE_CONTENT_END = "----- END EXACT CONTENT -----"
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _APPROVED_EXEC_ENV_ALLOWLIST = frozenset({
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE",
     "TERM", "COLORTERM", "TMPDIR", "TMP", "TEMP", "TZ",
@@ -1001,12 +1001,29 @@ _APPROVED_ENV_SECRET_RE = re.compile(
 )
 
 
-def _approved_has_disallowed_path_chars(value: str) -> bool:
-    """True for NUL/control/format characters that make a displayed path lie."""
+def _approved_has_disallowed_chars(value: str, *, allow_lf_tab: bool = False) -> bool:
+    """True for NUL/control/format/hidden/non-ASCII-space chars that make display lie."""
+    controls = _format_controls()
     for ch in value:
-        if ch == "\x00" or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs"):
+        if allow_lf_tab and ch in ("\n", "\t"):
+            continue
+        if ch == "\x00":
+            return True
+        category = unicodedata.category(ch)
+        if category in ("Cc", "Cf", "Zl", "Zp", "Cs"):
+            return True
+        if ch == "\u034f":
+            return True
+        if category == "Zs" and ch != " ":
+            return True
+        if controls.get(ord(ch), ch) != ch:
             return True
     return False
+
+
+def _approved_has_disallowed_path_chars(value: str) -> bool:
+    """True for NUL/control/format/hidden chars that make a displayed path lie."""
+    return _approved_has_disallowed_chars(value, allow_lf_tab=False)
 
 
 def _approved_utf8_len(value: str) -> int:
@@ -1022,7 +1039,8 @@ def _validate_approved_path(path, label: str) -> List[str]:
     if not path.startswith("/"):
         raise ValueError(f"{label} must be an absolute path")
     if _approved_has_disallowed_path_chars(path):
-        raise ValueError(f"{label} contains NUL, control or format characters")
+        raise ValueError(
+            f"{label} contains NUL, control, format or non-ASCII space characters")
     parts = path.split("/")[1:]
     if not parts or any(part in ("", ".", "..") for part in parts):
         raise ValueError(f"{label} must not contain empty, '.' or '..' path components")
@@ -1063,8 +1081,10 @@ def _validate_approved_plan(plan) -> Dict[str, Any]:
             for arg in argv:
                 if not isinstance(arg, str):
                     raise ValueError(f"step {index} 'argv' items must be strings")
-                if "\x00" in arg:
-                    raise ValueError(f"step {index} 'argv' contains a NUL byte")
+                if _approved_has_disallowed_chars(arg, allow_lf_tab=False):
+                    raise ValueError(
+                        f"step {index} 'argv' contains NUL, control, format or "
+                        "non-ASCII space characters")
                 if _approved_utf8_len(arg) > _APPROVED_PLAN_MAX_ARG_BYTES:
                     raise ValueError(
                         f"step {index} 'argv' item exceeds {_APPROVED_PLAN_MAX_ARG_BYTES} UTF-8 bytes")
@@ -1082,6 +1102,10 @@ def _validate_approved_plan(plan) -> Dict[str, Any]:
             content = step.get("content")
             if not isinstance(content, str):
                 raise ValueError(f"step {index} 'content' must be a string")
+            if _approved_has_disallowed_chars(content, allow_lf_tab=True):
+                raise ValueError(
+                    f"step {index} 'content' contains NUL, control, format or "
+                    "non-ASCII space characters")
             content_bytes = _approved_utf8_len(content)
             if content_bytes > _APPROVED_PLAN_MAX_CONTENT_BYTES:
                 raise ValueError(
@@ -1122,6 +1146,10 @@ def _normalize_approved_plan(plan) -> Dict[str, Any]:
         resolved = os.path.realpath(cwd)
         if not os.path.isdir(resolved):
             raise ValueError(f"cwd does not resolve to a directory: {cwd}")
+        if _approved_has_disallowed_path_chars(resolved):
+            raise ValueError(
+                "cwd resolves to a path containing NUL, control, format or "
+                "non-ASCII space characters")
         step["cwd"] = resolved
     return normalized
 
@@ -1217,9 +1245,12 @@ def _plan_approval_from_response(text: str, token: str):
     return None, ""
 
 
-def _sanitize_scope_text(value: str) -> str:
-    """Defuse bidi/format controls in card metadata (validation rejects them too)."""
-    return str(value).translate(_format_controls())
+def _assert_clean_scope_value(value, label, *, allow_lf_tab=False):
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if _approved_has_disallowed_chars(value, allow_lf_tab=allow_lf_tab):
+        raise ValueError(
+            f"{label} contains NUL, control, format or non-ASCII space characters")
 
 
 def render_approved_plan_scope(plan: Dict[str, Any]) -> str:
@@ -1229,16 +1260,21 @@ def render_approved_plan_scope(plan: Dict[str, Any]) -> str:
     for index, step in enumerate(plan.get("steps", []), 1):
         if step.get("type") == "exec":
             cwd = step.get("cwd") or default_cwd
-            argv = " ".join(shlex.quote(_sanitize_scope_text(arg))
-                            for arg in step.get("argv", []))
-            lines.append(f"{index}. EXEC (cwd={_sanitize_scope_text(cwd)}): {argv}")
+            _assert_clean_scope_value(cwd, "cwd", allow_lf_tab=False)
+            argv_items = step.get("argv", [])
+            for arg in argv_items:
+                _assert_clean_scope_value(arg, "argv", allow_lf_tab=False)
+            argv = " ".join(shlex.quote(arg) for arg in argv_items)
+            lines.append(f"{index}. EXEC (cwd={shlex.quote(cwd)}): {argv}")
         elif step.get("type") == "write_file":
-            path = _sanitize_scope_text(step.get("path", ""))
+            path = step.get("path", "")
             content = step.get("content", "")
+            _assert_clean_scope_value(path, "path", allow_lf_tab=False)
+            _assert_clean_scope_value(content, "content", allow_lf_tab=True)
             size = len(content.encode("utf-8"))
             expected = step.get("expected_sha256")
             target = "new file" if expected is None else ("sha256=" + expected[:12] + "...")
-            lines.append(f"{index}. WRITE {path} ({size} bytes, {target}):")
+            lines.append(f"{index}. WRITE {shlex.quote(path)} ({size} bytes, {target}):")
             lines.append(_APPROVED_WRITE_CONTENT_BEGIN)
             lines.append(content)
             lines.append(_APPROVED_WRITE_CONTENT_END)

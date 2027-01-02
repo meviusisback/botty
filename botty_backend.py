@@ -24,7 +24,7 @@ import threading
 import stat
 import errno
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 # Base paths
 BOTTY_DATA_DIR = Path.home() / ".local" / "share" / "botty"
@@ -311,6 +311,9 @@ def botty_profile_exists() -> bool:
     return HERMES_BOTTY_DIR.is_dir() or HERMES_CONFIG_FILE.exists()
 
 
+SUPPORTED_HERMES_PROFILES = ("botty", "default")
+
+
 def effective_hermes_profile() -> Optional[str]:
     """The Hermes profile Botty runs against: "botty", or None = default."""
     return "botty" if botty_profile_exists() else None
@@ -336,8 +339,14 @@ def hermes_profile_args() -> List[str]:
     return ["-p", "botty"] if botty_profile_exists() else ["-p", "default"]
 
 
+def _hermes_state_db_for_profile(profile: Optional[str]) -> Path:
+    """Session ledger of a Hermes profile: botty's own DB, else the default one."""
+    return (HERMES_STATE_DB if _normalize_hermes_profile(profile) == "botty"
+            else HERMES_DIR / "state.db")
+
+
 def _effective_hermes_state_db() -> Path:
-    return HERMES_STATE_DB if botty_profile_exists() else HERMES_DIR / "state.db"
+    return _hermes_state_db_for_profile(effective_hermes_profile())
 
 
 def _hermes_config_file_for_profile(profile: Optional[str]) -> Path:
@@ -508,17 +517,27 @@ def _hermes_resume_policy_failure(run: Dict[str, Any]) -> bool:
     return bool(_HERMES_RESUME_POLICY_ERROR.fullmatch(stderr))
 
 
-def hermes_session_exists(name: str) -> bool:
-    """True when a session titled `name` exists in the botty profile ledger.
+_PROFILE_UNSET = object()
 
-    Read-only open with a short lock timeout; any failure (missing DB, lock,
-    schema drift) assumes resume (omit the flags): a resume always works,
-    while wrongly-included flags hard-fail the query.
+
+def hermes_session_exists(name: str, profile: Any = _PROFILE_UNSET) -> bool:
+    """True when a session titled `name` exists in the selected profile ledger.
+
+    Omitting `profile` checks the effective profile's DB; an explicit profile
+    ("botty", "default" or None) checks that profile's DB. Read-only open with
+    a short lock timeout; any failure (missing DB, lock, schema drift) assumes
+    resume (omit the flags): a resume always works, while wrongly-included flags
+    hard-fail the query.
     """
     try:
         import sqlite3
 
-        uri = f"file:{_effective_hermes_state_db()}?mode=ro"
+        state_db = (
+            _effective_hermes_state_db()
+            if profile is _PROFILE_UNSET
+            else _hermes_state_db_for_profile(profile)
+        )
+        uri = f"file:{state_db}?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=2)
         try:
             row = con.execute(
@@ -3019,35 +3038,92 @@ def capture_screen(mode: str = "activewindow") -> Dict[str, Any]:
         }
     }
 
-def reset_hermes_session(session_name: str = "botty-widget") -> Dict[str, Any]:
+def reset_hermes_session(
+    session_name: str = "botty-widget",
+    profiles: Optional[Tuple[str, ...]] = None,
+) -> Dict[str, Any]:
     """
-    Safely reset/archive the Hermes profile SQLite session for session_name.
-    Renames the session title to archived-botty-widget-<timestamp> so that
-    Hermes will create a fresh, clean session on the next --continue botty-widget --create-if-missing,
-    avoiding 100k+ token context bloat while keeping SQLite historical records intact.
+    Safely reset/archive the Hermes session for session_name in every target
+    profile (both "botty" and "default" by default).
+
+    Renames the active session title to archived-botty-widget-<timestamp> so
+    Hermes creates a fresh, clean session on the next --continue, while keeping
+    historical rows intact. Every profile is attempted (no short-circuit), and
+    any error fails the whole reset closed so Clear stays armed and retries
+    idempotently until every existing profile DB is clean.
     """
-    state_db = _effective_hermes_state_db()
-    if not state_db.exists():
-        return {"ok": True, "reset": False, "reason": "No state.db"}
-    try:
-        import sqlite3
-        con = sqlite3.connect(str(state_db), timeout=5.0)
-        cur = con.cursor()
-        now_ts = int(time.time())
-        cur.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sessions'")
-        if cur.fetchone()[0] > 0:
-            cur.execute("SELECT id FROM sessions WHERE title = ? OR id = ?", (session_name, session_name))
-            rows = cur.fetchall()
-            if rows:
-                new_title = f"archived-{session_name}-{now_ts}"
-                cur.execute("UPDATE sessions SET title = ? WHERE title = ? OR id = ?", (new_title, session_name, session_name))
-                con.commit()
-                con.close()
-                return {"ok": True, "reset": True, "archived_sessions": [r[0] for r in rows], "new_title": new_title}
-        con.close()
-        return {"ok": True, "reset": False, "reason": "No active session matching title"}
-    except Exception as e:
-        return {"ok": False, "error": f"Failed to reset Hermes session: {str(e)}"}
+    if profiles is None:
+        profiles = SUPPORTED_HERMES_PROFILES
+    target_profiles: List[str] = []
+    errors: Dict[str, str] = {}
+    for profile in profiles:
+        try:
+            normalized = _normalize_hermes_profile(profile)
+        except ValueError as exc:
+            errors[str(profile)] = str(exc)
+            continue
+        if normalized not in target_profiles:
+            target_profiles.append(normalized)
+
+    import sqlite3
+    now_ts = int(time.time())
+    per_profile: Dict[str, Dict[str, Any]] = {}
+    archived_sessions: List[Any] = []
+    new_titles: Dict[str, str] = {}
+    for profile in target_profiles:
+        state_db = _hermes_state_db_for_profile(profile)
+        if not state_db.exists():
+            per_profile[profile] = {"ok": True, "reset": False, "reason": "No state.db"}
+            continue
+        con = None
+        try:
+            con = sqlite3.connect(str(state_db), timeout=5.0)
+            cur = con.cursor()
+            cur.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sessions'")
+            if cur.fetchone()[0] > 0:
+                cur.execute("SELECT id FROM sessions WHERE title = ? OR id = ?",
+                            (session_name, session_name))
+                rows = cur.fetchall()
+                if rows:
+                    new_title = f"archived-{session_name}-{now_ts}"
+                    cur.execute("UPDATE sessions SET title = ? WHERE title = ? OR id = ?",
+                                (new_title, session_name, session_name))
+                    con.commit()
+                    archived_sessions.extend(r[0] for r in rows)
+                    new_titles[profile] = new_title
+                    per_profile[profile] = {
+                        "ok": True,
+                        "reset": True,
+                        "archived_sessions": [r[0] for r in rows],
+                        "new_title": new_title,
+                    }
+                    continue
+            per_profile[profile] = {"ok": True, "reset": False,
+                                    "reason": "No active session matching title"}
+        except Exception as e:
+            err = f"Failed to reset Hermes session: {str(e)}"
+            errors[profile] = err
+            per_profile[profile] = {"ok": False, "error": err}
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    result: Dict[str, Any] = {
+        "ok": not errors,
+        "reset": bool(archived_sessions),
+        "profiles": per_profile,
+        "archived_sessions": archived_sessions,
+    }
+    if new_titles:
+        result["new_titles"] = new_titles
+    if errors:
+        result["errors"] = errors
+        result["error"] = "; ".join(f"{profile}: {err}"
+                                    for profile, err in errors.items())
+    return result
 
 
 def _session_messages_filter(cur) -> str:
@@ -4134,6 +4210,57 @@ def _ask_body(query: str, image_path: Optional[str] = None, file_path: Optional[
                     f"on the default profile is {retry_enforcement_state}. Repair the "
                     "Hermes approvals config, switch Sandbox off, or approve an explicit card run.",
                     engine=engine, model=selected_model)
+        # A fallback lands on whatever session the default profile kept; always
+        # archive it first so neither a pre-1.1.3 clear nor a cleared botty
+        # session can resume context on the profile the widget fell back to.
+        default_reset = reset_hermes_session(HERMES_SESSION_NAME, profiles=("default",))
+        if not (isinstance(default_reset, dict) and default_reset.get("ok")):
+            default_err = str((default_reset or {}).get("error") or "unknown error")
+            append_botty_log(
+                "HERMES PROFILE default retry refused: session reset failed: "
+                f"{default_err}")
+            _release_ask_lock()
+            try:
+                query_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return _ask_refused(
+                "Hermes profile fallback refused: the default profile session could "
+                f"not be reset ({default_err}). Nothing was sent to the model; repair "
+                "the session database and retry.",
+                engine=engine, model=selected_model)
+        # Re-read the default ledger after the reset: a fresh --continue must not
+        # carry creation flags, and if a session somehow still exists resume-safe
+        # flags are stripped instead of failing the turn.
+        default_is_resume = hermes_session_exists(HERMES_SESSION_NAME, profile="default")
+        if default_is_resume:
+            cmd = strip_hermes_creation_flags(cmd)
+        # include_directive was decided from the botty ledger; a fresh default
+        # session has no preamble, so re-send it rather than dropping the
+        # sandbox/directive preamble from the fallback turn.
+        if not include_directive and not default_is_resume:
+            include_directive = True
+            try:
+                hermes_prompt = build_hermes_prompt(
+                    final_prompt, BOTTY_AGENT_DIRECTIVE, mode_line,
+                    include_directive, build_approval_envelope_line(approval_token))
+                _write_private_file(query_tmp, hermes_prompt)
+            except Exception as exc:
+                append_botty_log(
+                    "HERMES PROFILE default retry refused: prompt rewrite failed: "
+                    f"{exc}")
+                _release_ask_lock()
+                try:
+                    query_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return _ask_refused(
+                    "Hermes profile fallback refused: could not rebuild the prompt "
+                    f"for the clean default session ({exc}).",
+                    engine=engine, model=selected_model)
+            append_botty_log(
+                f"PROMPT [default]: {len(hermes_prompt)} chars, directive "
+                "re-sent (fresh fallback session)")
         try:
             run = run_bounded_process(
                 cmd,

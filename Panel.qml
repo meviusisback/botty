@@ -262,6 +262,7 @@ Panel {
     if (!m.id) return false
     if (m.sandbox_approved_at || m.sandbox_denied_at || !m.sandbox_token) return false
     if (!m.sandbox_scope) return false
+    if (!m.sandbox_plan_sha256) return false
     if (m.sandbox_profile !== "botty" && m.sandbox_profile !== "default") return false
     if (m.engine !== "hermes") return false
     if (typeof m.sandbox_minted_at !== "number" || m.sandbox_minted_at <= 0) return false
@@ -1307,8 +1308,8 @@ Panel {
                                 visible: modelData.sandbox_profile === "botty"
                                   || modelData.sandbox_profile === "default"
                                 textFormat: Text.PlainText
-                                text: "Hermes profile: " + (modelData.sandbox_profile || "")
-                                  + " — approval runs only on this profile."
+                                text: "Plan originated under Hermes profile: " + (modelData.sandbox_profile || "")
+                                  + " — executed directly in Botty."
                                 wrapMode: Text.Wrap
                                 color: root.dim
                                 font.family: root.fontFamily
@@ -1321,17 +1322,12 @@ Panel {
                                 textFormat: Text.PlainText
                                 wrapMode: Text.Wrap
                                 color: root.foreground
-                                font.family: root.fontFamily
+                                font.family: "monospace"
                                 font.pixelSize: Style.space(10)
                                 Layout.fillWidth: true
                               }
                               Text {
-                                text: ((modelData.sandbox_mode === true)
-                                  ? "Writes are blocked while Sandbox Mode is active. "
-                                  : (modelData.sandbox_mode === false)
-                                    ? "Sandbox Mode is off; the engine's own gate refused this write. "
-                                    : "This card does not record which sandbox mode was in force. ")
-                                  + "Approving starts ONE unrestricted run scoped only by the proposal above. Verify every path and command yourself."
+                                text: "Approving executes ONLY the exact steps shown above directly in Botty (no shell interpretation, no agent --yolo run). Stops on the first failure."
                                 textFormat: Text.PlainText
                                 wrapMode: Text.Wrap
                                 color: root.foreground
@@ -1346,7 +1342,7 @@ Panel {
                                 Button {
                                   visible: root.cardIsApprovable(modelData)
                                   iconText: "󰄬"
-                                  text: (modelData.sandbox_mode === true) ? "Approve & bypass sandbox" : "Approve & run once"
+                                  text: "Approve & execute plan"
                                   selected: true
                                   implicitHeight: Style.space(28)
                                   fontSize: Style.space(10)
@@ -1387,7 +1383,7 @@ Panel {
                               Text {
                                 visible: !!modelData.sandbox_request && !modelData.sandbox_approved_at
                                   && !modelData.sandbox_denied_at && !root.cardIsApprovable(modelData)
-                                text: "This card cannot be approved (incomplete or older than 30 minutes). Re-run the task sandboxed for a fresh card."
+                                text: "This card cannot be approved (incomplete, older than 30 minutes, or from an older Botty version). Re-run the task sandboxed for a fresh card."
                                 textFormat: Text.PlainText
                                 wrapMode: Text.Wrap
                                 color: root.warning

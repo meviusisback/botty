@@ -6,7 +6,7 @@
 
 - **Follows the Omarchy default agent.** Botty's default engine resolves `~/.config/omarchy/defaults/agent` at run time (`hermes`, `omp`, `opencode`, `pi`, `claude`, `codex`); Settings can promote the current runner to be the Omarchy default. Hermes is also selectable directly, with the Botty profile when installed and automatic fallback to the default profile when it is not.
 - **Lean chat composer.** One-line input with action chips inside the same surface: Attach (file picker; right-click pastes a clipboard image), Screenshot (active-window capture), Context (active app, cwd, git branch), and Sandbox toggle.
-- **Sandbox approval gate.** With Sandbox Mode on, writes are denied by Hermes's approval gate; the agent proposes concrete actions and Botty shows an approval card bound to a per-turn token. One approval = one scoped run (`--yolo`), valid for 30 minutes; Deny retires the card.
+- **Sandbox approval gate.** With Sandbox Mode on, writes are denied by Hermes's approval gate; the agent proposes a strict JSON plan (`exec` / `write_file` steps) and Botty shows an approval card rendered from that plan and bound to a per-turn token. One approval = one direct execution of exactly those steps in Botty (no shell interpretation, no agent run), valid for 30 minutes; it stops on the first failure and Deny retires the card.
 - **Memories & skills.** View and delete stored memories (`MEMORY.md` / `USER.md`) and installed skills; add facts per user/system. They follow the active Hermes profile (botty profile if present, otherwise the default profile).
 - **Settings.** Engine (Omarchy default / Hermes), Hermes model, Omarchy default agent, Sandbox mode with enforcement warnings, notification toggles, and test notification.
 - **Light by design.** No polling timers: one `snapshot` call on open/changes, plus `FileView` watchers on `status.json`/`history.json`. Non-chat views are lazy-loaded. History is windowed and stores no raw engine output. JSON state is compact and atomically replaced.
@@ -77,7 +77,7 @@ Agent request timeout is `request_timeout_seconds` in `~/.local/share/botty/conf
 - Agent answers render as **plain text** (no Markdown/HTML interpretation), so crafted output cannot load remote images or spoof chrome.
 - Screen captures are written `0600` inside a `0700` folder and pruned to the newest 20.
 - Attachment inspection refuses symlinks, kernel pseudo-files, credential stores, private keys, and files over 5 MB.
-- The sandbox approval card publishes the exact scope that the single approved `--yolo` run receives; per-turn tokens travel in the prompt and are stored in local history only to bind the card.
+- The sandbox approval card publishes the exact plan bytes Botty executes directly (strict schema, canonical SHA-256 binding, re-extracted from the stored message before execution); per-turn tokens travel in the prompt and are stored in local history only to bind the card.
 - Sandbox Mode is technically enforced only by Hermes; Botty refuses sandboxed runs on other agents and when the Hermes profile weakens or obscures its approval gate, and Settings shows the current enforcement status.
 - Memory/skill writes are owner-only; memories live in the active Hermes profile.
 
